@@ -93,9 +93,21 @@ def convert_temperature_k_to_c(da: xr.DataArray, kelvin_to_c: float) -> xr.DataA
 
 
 def to_celsius_if_needed(da: xr.DataArray, kelvin_to_c: float) -> xr.DataArray:
-    """
-    Safely convert temperature to Celsius: check units first, and only use
-    the sample-mean heuristic when units are missing.
+    """Convert a temperature DataArray to Celsius when Kelvin is indicated.
+
+    Checks ``units`` metadata first (``"k"`` or ``"kelvin"``). When ``units``
+    is missing or empty, falls back to a heuristic using the spatial mean of
+    the first ``time`` slice—converting if that mean is finite and greater than
+    100 (assuming Kelvin)—and otherwise returns ``da`` unchanged.
+
+    Args:
+        da: Input ``xarray.DataArray`` representing temperature.
+        kelvin_to_c: Offset passed to :func:`convert_temperature_k_to_c` when
+            conversion is triggered.
+
+    Returns:
+        Converted ``xarray.DataArray`` in Celsius if Kelvin is detected, or the
+        original ``da`` unchanged.
     """
     units = str(da.attrs.get("units", "")).strip().lower()
 
