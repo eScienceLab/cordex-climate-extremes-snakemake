@@ -62,6 +62,20 @@ def is_temperature_var(var_name: str, da: xr.DataArray) -> bool:
 
 
 def convert_temperature_k_to_c(da: xr.DataArray, kelvin_to_c: float) -> xr.DataArray:
+    """Convert a temperature DataArray from Kelvin to Celsius.
+
+    Subtracts ``kelvin_to_c`` from ``da``, copies existing metadata attributes,
+    updates ``units`` to ``"C"``, and appends a conversion note to
+    ``long_name``.
+
+    Args:
+        da: Input ``xarray.DataArray`` in Kelvin.
+        kelvin_to_c: Offset subtracted from ``da`` to obtain Celsius (typically
+            ``273.15``).
+
+    Returns:
+        A new ``xarray.DataArray`` with Celsius values and updated metadata.
+    """
     out = da - kelvin_to_c
     out.attrs = dict(da.attrs)
     out.attrs["units"] = "C"
