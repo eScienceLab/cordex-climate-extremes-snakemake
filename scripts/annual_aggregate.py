@@ -86,6 +86,20 @@ def convert_temperature_k_to_c(da: xr.DataArray, kelvin_to_c: float) -> xr.DataA
 
 
 def convert_precip_flux_to_mm_per_timestep(da: xr.DataArray) -> xr.DataArray:
+    """Convert precipitation flux from kg m-2 s-1 to mm/day.
+
+    Multiplies ``da`` by ``86400`` (seconds per day), casts the result to
+    ``float32``, copies existing attributes, and updates ``units`` and
+    ``long_name``.
+
+    Args:
+        da: Input ``xarray.DataArray`` containing mean precipitation flux
+            (typically in ``kg m-2 s-1``, equivalent to ``mm/s``).
+
+    Returns:
+        A new ``xarray.DataArray`` in ``float32`` with values in ``mm/day``
+        and updated metadata attributes.
+    """
     out = (da * 86400).astype("float32")
     out.attrs = dict(da.attrs)
     out.attrs["units"] = "mm/day"
