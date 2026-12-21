@@ -1,3 +1,10 @@
+"""Aggregate a Snakemake NetCDF climate variable into annual summaries.
+
+Opens the input dataset, converts precipitation flux to ``mm/day`` (summed to
+``mm/year``) or Kelvin temperature fields to Celsius (averaged annually),
+preserves metadata attributes, and writes the annual NetCDF output.
+"""
+
 from pathlib import Path
 import xarray as xr
 
