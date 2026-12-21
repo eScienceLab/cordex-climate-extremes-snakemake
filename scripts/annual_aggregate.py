@@ -1,8 +1,33 @@
+"""Aggregate a Snakemake NetCDF climate variable into annual summaries.
+
+Opens the input dataset, converts precipitation flux to ``mm/day`` (summed to
+``mm/year``) or Kelvin temperature fields to Celsius (averaged annually),
+preserves metadata attributes, and writes the annual NetCDF output.
+"""
+
 from pathlib import Path
 import xarray as xr
 
 
 def open_ds(nc_path: Path) -> xr.Dataset:
+    """Open a NetCDF dataset with decoded times and validate basic structure.
+
+    Checks that the dataset contains at least one data variable and exposes a
+    ``time`` dimension or coordinate, closing the file handle before raising if
+    either check fails.
+
+    Args:
+        nc_path: Path to the NetCDF file to open.
+
+    Returns:
+        An opened ``xarray.Dataset`` containing data variables and a ``time``
+        dimension or coordinate.
+
+    Raises:
+        ValueError: If the dataset has no ``data_vars`` or lacks a ``time``
+            coordinate/dimension.
+        OSError: If the file cannot be opened or read by xarray.
+    """
     ds = xr.open_dataset(nc_path, decode_times=True)
     if len(ds.data_vars) == 0:
         ds.close()
@@ -14,6 +39,21 @@ def open_ds(nc_path: Path) -> xr.Dataset:
 
 
 def is_temperature_var(var_name: str, da: xr.DataArray) -> bool:
+    """Determine whether a DataArray represents a temperature variable.
+
+    Checks CF/NetCDF metadata attributes (``units``, ``standard_name``, and
+    ``long_name``) first, then falls back to substring matching on
+    ``var_name`` (``temp``, ``temperature``, or ``tas``).
+
+    Args:
+        var_name: Name of the variable associated with ``da``.
+        da: ``xarray.DataArray`` whose attributes are inspected.
+
+    Returns:
+        ``True`` if the variable appears to be a temperature field (for
+        example, Kelvin units, ``temperature`` in metadata, or a matching
+        variable name), otherwise ``False``.
+    """
     units = str(da.attrs.get("units", "")).strip().lower()
     stdn = str(da.attrs.get("standard_name", "")).lower()
     lnam = str(da.attrs.get("long_name", "")).lower()
@@ -29,6 +69,20 @@ def is_temperature_var(var_name: str, da: xr.DataArray) -> bool:
 
 
 def convert_temperature_k_to_c(da: xr.DataArray, kelvin_to_c: float) -> xr.DataArray:
+    """Convert a temperature DataArray from Kelvin to Celsius.
+
+    Subtracts ``kelvin_to_c`` from ``da``, copies existing metadata attributes,
+    updates ``units`` to ``"C"``, and appends a conversion note to
+    ``long_name``.
+
+    Args:
+        da: Input ``xarray.DataArray`` in Kelvin.
+        kelvin_to_c: Offset subtracted from ``da`` to obtain Celsius (typically
+            ``273.15``).
+
+    Returns:
+        A new ``xarray.DataArray`` with Celsius values and updated metadata.
+    """
     out = da - kelvin_to_c
     out.attrs = dict(da.attrs)
     out.attrs["units"] = "C"
@@ -39,6 +93,20 @@ def convert_temperature_k_to_c(da: xr.DataArray, kelvin_to_c: float) -> xr.DataA
 
 
 def convert_precip_flux_to_mm_per_timestep(da: xr.DataArray) -> xr.DataArray:
+    """Convert precipitation flux from kg m-2 s-1 to mm/day.
+
+    Multiplies ``da`` by ``86400`` (seconds per day), casts the result to
+    ``float32``, copies existing attributes, and updates ``units`` and
+    ``long_name``.
+
+    Args:
+        da: Input ``xarray.DataArray`` containing mean precipitation flux
+            (typically in ``kg m-2 s-1``, equivalent to ``mm/s``).
+
+    Returns:
+        A new ``xarray.DataArray`` in ``float32`` with values in ``mm/day``
+        and updated metadata attributes.
+    """
     out = (da * 86400).astype("float32")
     out.attrs = dict(da.attrs)
     out.attrs["units"] = "mm/day"
@@ -49,6 +117,18 @@ def convert_precip_flux_to_mm_per_timestep(da: xr.DataArray) -> xr.DataArray:
 
 
 def main():
+    """Aggregate a NetCDF climate variable to annual summaries for Snakemake.
+
+    Reads the input dataset injected via ``snakemake``, converts precipitation
+    flux to daily totals before summing to ``mm/year``, converts Kelvin
+    temperature variables to Celsius before computing annual means, preserves
+    variable and dataset metadata, and writes the resulting NetCDF file.
+
+    Raises:
+        KeyError: If ``kelvin_to_c`` is missing from ``snakemake.config``.
+        ValueError: If the input NetCDF lacks data variables or a ``time``
+            dimension/coordinate (propagated from :func:`open_ds`).
+    """
     cfg = snakemake.config
 
     input_path = Path(snakemake.input.nc_file)

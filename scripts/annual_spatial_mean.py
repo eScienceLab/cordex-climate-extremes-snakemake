@@ -1,10 +1,31 @@
+"""Build annual spatially averaged time series from Snakemake NetCDF files.
+
+Collapses non-``year`` dimensions for each variable, deduplicates colliding
+column names, and exports aligned CSV, TXT, and NetCDF time series.
+"""
 from pathlib import Path
 import pandas as pd
 import xarray as xr
 
 
 def spatial_mean_timeseries(ds: xr.Dataset, var: str) -> xr.DataArray:
-    """Return an annual timeseries by averaging across all dimensions except 'year'."""
+    """Compute an annual time series by averaging a variable over non-year dims.
+
+    Extracts ``ds[var]``, verifies that a ``"year"`` dimension is present,
+    reduces all other dimensions with ``NaN``-ignoring mean, and preserves the
+    variable name and metadata attributes.
+
+    Args:
+        ds: Input ``xarray.Dataset`` containing the target variable.
+        var: Name of the variable in ``ds`` to average.
+
+    Returns:
+        A 1D ``xarray.DataArray`` indexed by ``year`` with copied metadata.
+
+    Raises:
+        KeyError: If ``var`` is not present in ``ds``.
+        ValueError: If ``ds[var]`` lacks a ``"year"`` dimension.
+    """
     da = ds[var]
 
     if "year" not in da.dims:
@@ -21,6 +42,19 @@ def spatial_mean_timeseries(ds: xr.Dataset, var: str) -> xr.DataArray:
 
 
 def main():
+    """Build annual spatially averaged time series from Snakemake NetCDF inputs.
+
+    Reads annual NetCDF files injected via ``snakemake.input``, extracts each
+    variable's ``year`` time series using :func:`spatial_mean_timeseries`
+    (disambiguating duplicate variable names with the file stem), logs whether
+    precipitation is detected, and writes CSV, TXT, and NetCDF outputs.
+
+    Raises:
+        FileNotFoundError: If no input files are provided via
+            ``snakemake.input``.
+        ValueError: If no time series can be extracted from the input files,
+            or if a variable lacks a ``year`` dimension.
+    """
     input_files = sorted(Path(p) for p in snakemake.input)
 
     out_csv = Path(snakemake.output.csv)

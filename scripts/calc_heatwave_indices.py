@@ -1,3 +1,12 @@
+"""Compute and export annual heatwave indices (CDD, Humidex, and simplified WBGT).
+
+Supports execution both as a Snakemake ``script:`` rule (via ``snakemake`` in
+globals and :func:`run_from_snakemake`) and as a standalone CLI utility (via
+:func:`main` and :func:`parse_args`). Reads daily maximum temperature (TX) and
+relative humidity (RH) NetCDF datasets, normalizes units to Celsius and
+percent, aligns time axes, and exports spatial-mean, gridded, and point-level
+outputs in CSV, TXT, and NetCDF formats.
+"""
 import argparse
 import logging
 from pathlib import Path
@@ -15,6 +24,12 @@ logger = logging.getLogger(__name__)
 
 
 def configure_logging() -> None:
+    """Configure root logging with timestamps, levels, and logger names.
+
+    Sets the default logging level to ``logging.INFO`` and applies a
+    ``"%(asctime)s [%(levelname)s] %(name)s: %(message)s"`` format via
+    :func:`logging.basicConfig`.
+    """
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -22,6 +37,27 @@ def configure_logging() -> None:
 
 
 def open_ds(nc_path: Path) -> xr.Dataset:
+    """Open a NetCDF dataset with decoded times and validate basic structure.
+
+    Checks that ``nc_path`` exists before opening it with ``xarray``, wraps
+    read/decode failures in a ``RuntimeError``, and verifies that the dataset
+    contains at least one data variable and a ``time`` dimension or
+    coordinate—closing the file handle before raising if validation fails.
+
+    Args:
+        nc_path: Path to the NetCDF file to open.
+
+    Returns:
+        An opened ``xarray.Dataset`` with decoded times, data variables, and a
+        ``time`` dimension or coordinate.
+
+    Raises:
+        FileNotFoundError: If ``nc_path`` does not exist on disk.
+        RuntimeError: If ``xarray.open_dataset`` fails with ``OSError`` or
+            ``ValueError``.
+        ValueError: If the dataset has no data variables or lacks a ``time``
+            dimension/coordinate.
+    """
     if not nc_path.exists():
         raise FileNotFoundError(f"Input NetCDF file not found: {nc_path.resolve()}")
 
@@ -42,6 +78,23 @@ def open_ds(nc_path: Path) -> xr.Dataset:
 
 
 def find_main_variable(ds: xr.Dataset, preferred_keywords: list[str] | None = None) -> str:
+    """Select the primary data variable containing a ``time`` dimension.
+
+    Filters ``ds.data_vars`` to variables with a ``"time"`` dimension, returns
+    it immediately if there is only one match, and otherwise ranks candidates
+    by counting case-insensitive matches against ``preferred_keywords``.
+
+    Args:
+        ds: Input ``xarray.Dataset`` to inspect.
+        preferred_keywords: Optional list of substrings used to score candidate
+            variable names when multiple time-indexed variables exist.
+
+    Returns:
+        Name of the selected variable in ``ds``.
+
+    Raises:
+        ValueError: If no variable in ``ds`` includes a ``"time"`` dimension.
+    """
     candidates = [v for v in ds.data_vars if "time" in ds[v].dims]
     if not candidates:
         raise ValueError(
@@ -60,6 +113,20 @@ def find_main_variable(ds: xr.Dataset, preferred_keywords: list[str] | None = No
 
 
 def to_celsius_if_needed(da: xr.DataArray) -> xr.DataArray:
+    """Convert a temperature DataArray from Kelvin to Celsius when needed.
+
+    Checks ``units`` metadata first (``"k"`` or ``"kelvin"``). When ``units``
+    is empty or missing, falls back to a heuristic using the spatial mean of
+    the first ``time`` slice—converting if it exceeds ``100.0``—and logs any
+    extraction errors at debug level before returning ``da`` unchanged.
+
+    Args:
+        da: Input ``xarray.DataArray`` representing temperature.
+
+    Returns:
+        A new ``xarray.DataArray`` in Celsius with ``units`` set to ``"C"`` if
+        Kelvin is detected, or ``da`` unchanged otherwise.
+    """
     units = str(da.attrs.get("units", "")).strip().lower()
 
     if units in {"k", "kelvin"}:
@@ -83,6 +150,21 @@ def to_celsius_if_needed(da: xr.DataArray) -> xr.DataArray:
 
 
 def rh_to_percent_if_needed(da: xr.DataArray) -> xr.DataArray:
+    """Convert fractional relative humidity to percentage when needed.
+
+    Returns ``da`` unchanged if ``units`` metadata already indicates percent
+    (``"%"``, ``"percent"``, or ``"percentage"``). Otherwise inspects the
+    maximum value across ``da`` and scales by ``100.0`` (updating ``units`` to
+    ``"%"``) if that maximum is at most ``1.5``, logging any inspection errors
+    at debug level.
+
+    Args:
+        da: Input ``xarray.DataArray`` representing relative humidity.
+
+    Returns:
+        A ``DataArray`` in percent units if fractional scaling was applied, or
+        ``da`` unchanged otherwise.
+    """
     units = str(da.attrs.get("units", "")).strip().lower()
 
     if units in {"%", "percent", "percentage"}:
@@ -102,6 +184,19 @@ def rh_to_percent_if_needed(da: xr.DataArray) -> xr.DataArray:
 
 
 def spatial_mean_over_non_year_dims(da: xr.DataArray) -> xr.DataArray:
+    """Average a DataArray over all dimensions except ``year``.
+
+    Computes a ``NaN``-ignoring mean across every dimension in ``da.dims``
+    other than ``"year"``. If ``"year"`` is the only dimension (or no other
+    dimensions exist), returns ``da`` unchanged.
+
+    Args:
+        da: Input ``xarray.DataArray`` to reduce.
+
+    Returns:
+        A ``DataArray`` averaged over non-``year`` dimensions, or ``da``
+        unchanged when no reduction dimensions remain.
+    """
     dims_to_mean = [d for d in da.dims if d != "year"]
     if dims_to_mean:
         return da.mean(dim=dims_to_mean, skipna=True)
@@ -109,6 +204,22 @@ def spatial_mean_over_non_year_dims(da: xr.DataArray) -> xr.DataArray:
 
 
 def annual_aggregate(da: xr.DataArray, how: str) -> xr.DataArray:
+    """Aggregate a time-indexed DataArray to annual values.
+
+    Groups ``da`` by ``time.year`` and reduces along ``time`` ignoring ``NaN``
+    values using ``"mean"``, ``"max"``, or ``"sum"`` (case-insensitive,
+    whitespace-trimmed).
+
+    Args:
+        da: Input ``xarray.DataArray`` with a ``time`` coordinate.
+        how: Aggregation method name (``"mean"``, ``"max"``, or ``"sum"``).
+
+    Returns:
+        An ``xarray.DataArray`` indexed by ``year``.
+
+    Raises:
+        ValueError: If ``how`` is not one of the supported aggregation methods.
+    """
     agg = how.lower().strip()
     if agg == "mean":
         return da.groupby("time.year").mean("time", skipna=True)
@@ -122,12 +233,50 @@ def annual_aggregate(da: xr.DataArray, how: str) -> xr.DataArray:
 def apply_cooling_season_mask(
     da: xr.DataArray, cooling_start: str, cooling_end: str
 ) -> xr.DataArray:
+    """Mask a time-indexed DataArray to dates within the cooling season.
+
+    Formats ``da["time"]`` as ``"%m-%d"`` strings, builds a boolean mask for
+    dates falling inclusively between ``cooling_start`` and ``cooling_end``,
+    and applies it with :meth:`xarray.DataArray.where` (setting outside dates
+    to ``NaN``).
+
+    Args:
+        da: Input ``xarray.DataArray`` with a datetime-like ``time``
+            coordinate.
+        cooling_start: Inclusive start date formatted as ``"MM-DD"`` (e.g.,
+            ``"05-01"``).
+        cooling_end: Inclusive end date formatted as ``"MM-DD"`` (e.g.,
+            ``"09-30"``).
+
+    Returns:
+        A masked ``xarray.DataArray`` retaining values inside the cooling
+        season and ``NaN`` elsewhere.
+    """
     mmdd = da["time"].dt.strftime("%m-%d")
     mask = (mmdd >= cooling_start) & (mmdd <= cooling_end)
     return da.where(mask)
 
 
 def annual_points_to_dataframe(da: xr.DataArray) -> pd.DataFrame:
+    """Convert an annual DataArray into a wide DataFrame of spatial points.
+
+    Validates that ``da`` has a ``"year"`` dimension. If no non-``year``
+    dimensions exist, converts the 1D series directly; otherwise stacks all
+    spatial dimensions into a ``point`` axis, renames columns to
+    ``point_0``, ``point_1``, ..., and returns a DataFrame with ``"year"``
+    reset to a ``"Year"`` column.
+
+    Args:
+        da: Input ``xarray.DataArray`` indexed by ``"year"`` and optional
+            spatial dimensions.
+
+    Returns:
+        A ``pandas.DataFrame`` containing ``"Year"`` and either the single
+        series column or ``point_<idx>`` columns.
+
+    Raises:
+        ValueError: If ``da`` is missing the ``"year"`` dimension.
+    """
     if "year" not in da.dims:
         raise ValueError("DataArray is missing required 'year' dimension.")
 
@@ -143,6 +292,20 @@ def annual_points_to_dataframe(da: xr.DataArray) -> pd.DataFrame:
 
 
 def save_single_series(df: pd.DataFrame, out_dir: Path, stem: str) -> None:
+    """Save a time-series DataFrame as comma-separated CSV and tab-separated TXT.
+
+    Writes ``df`` without row indices to ``<out_dir>/<stem>.csv`` and
+    ``<out_dir>/<stem>.txt``, then logs the saved filenames.
+
+    Args:
+        df: DataFrame containing the series to export.
+        out_dir: Directory where the output files are written (assumed to
+            exist).
+        stem: Base filename without extension used for both outputs.
+
+    Raises:
+        OSError: If writing either output file fails.
+    """
     out_csv = out_dir / f"{stem}.csv"
     out_txt = out_dir / f"{stem}.txt"
     df.to_csv(out_csv, index=False)
@@ -156,6 +319,28 @@ def compute_humidex_daily(
     engine: str,
     model: str,
 ) -> xr.DataArray:
+    """Compute daily Humidex from temperature and relative humidity DataArrays.
+
+    Dispatches calculation to either ``pythermalcomfort`` (using ``model`` with
+    ``round_output=False``) or ``thermofeel`` (computing dew point first and
+    converting Humidex values between Kelvin and Celsius), returning a
+    ``DataArray`` aligned to ``tx`` coordinates and dimensions.
+
+    Args:
+        tx: Air temperature ``xarray.DataArray`` (expected in Celsius).
+        rh: Relative humidity ``xarray.DataArray`` (expected in percent).
+        engine: Calculation backend name (``"pythermalcomfort"`` or
+            ``"thermofeel"``, case-insensitive).
+        model: Humidex model identifier passed to ``pythermalcomfort`` when
+            ``engine`` is ``"pythermalcomfort"``.
+
+    Returns:
+        An ``xarray.DataArray`` named ``"Humidex"`` with ``tx`` coords/dims
+        and updated ``long_name`` and ``units`` attributes.
+
+    Raises:
+        ValueError: If ``engine`` is not supported.
+    """
     eng = engine.lower().strip()
     if eng == "pythermalcomfort":
         humidex_values = pt_humidex(
@@ -187,6 +372,20 @@ def compute_humidex_daily(
 
 
 def compute_wbgt_simple_daily(tx: xr.DataArray, rh: xr.DataArray) -> xr.DataArray:
+    """Compute daily simplified WBGT from temperature and relative humidity.
+
+    Converts ``tx`` to Kelvin for :func:`thermofeel.calculate_wbgt_simple`,
+    converts the returned simplified Wet Bulb Globe Temperature back to
+    Celsius, and wraps it in an ``xarray.DataArray`` aligned to ``tx``.
+
+    Args:
+        tx: Air temperature ``xarray.DataArray`` (expected in Celsius).
+        rh: Relative humidity ``xarray.DataArray`` (expected in percent).
+
+    Returns:
+        An ``xarray.DataArray`` named ``"WBGT_simple"`` with ``tx`` coords/dims
+        and ``long_name`` and ``units`` (``"C"``) metadata.
+    """
     wbgt_simple_k = thermofeel.calculate_wbgt_simple(tx.values + 273.15, rh.values)
     wbgt_simple_c = np.asarray(wbgt_simple_k) - 273.15
     da = xr.DataArray(wbgt_simple_c, coords=tx.coords, dims=tx.dims, name="WBGT_simple")
@@ -202,6 +401,42 @@ def run_heatwave_indices(
     period_tag: str,
     settings: dict[str, Any] | None = None,
 ) -> None:
+    def run_heatwave_indices(
+    tx_file: Path,
+    rh_file: Path,
+    out_dir: Path,
+    period_tag: str,
+    settings: dict[str, Any] | None = None,
+) -> None:
+    """Compute and export annual CDD, Humidex, and simplified WBGT outputs.
+
+    Opens ``tx_file`` and ``rh_file``, selects and unit-normalizes the primary
+    temperature and relative humidity variables, aligns them along ``time``,
+    computes daily and annual Cooling Degree Days (CDD), Humidex, and
+    simplified WBGT (with optional cooling-season masking), and writes
+    combined/per-index CSV, TXT, and NetCDF files plus spatial-point tables.
+
+    Args:
+        tx_file: Path to the NetCDF file containing maximum temperature.
+        rh_file: Path to the NetCDF file containing relative humidity.
+        out_dir: Directory where tabular and NetCDF outputs are written.
+        period_tag: Label appended to output filenames (e.g., ``"1981_2010"``).
+        settings: Optional configuration overrides for base temperature
+            (``tbase_c``), cooling-season bounds (``cooling_start``,
+            ``cooling_end``), Humidex backend/model (``humidex_engine``,
+            ``humidex_model``), annual aggregations (``annual_agg_humidex``,
+            ``annual_agg_wbgt``), and cooling-season masks
+            (``apply_cooling_season_to_humidex``,
+            ``apply_cooling_season_to_wbgt``).
+
+    Raises:
+        FileNotFoundError: If either input NetCDF file does not exist.
+        RuntimeError: If opening either NetCDF dataset fails.
+        ValueError: If datasets lack required variables/dimensions, have no
+            overlapping ``time`` steps, or have mismatched annual ``year``
+            coordinates across indices.
+        OSError: If writing output files fails.
+    """
     cfg = settings or {}
     tbase_c = float(cfg.get("tbase_c", 26.0))
     cooling_start = str(cfg.get("cooling_start", "05-01"))
@@ -399,6 +634,24 @@ def run_heatwave_indices(
 
 
 def run_from_snakemake(smk: Any) -> None:
+    """Bridge a Snakemake rule object into :func:`run_heatwave_indices`.
+
+    Resolves ``tx`` and ``rh`` input paths, output directory, and
+    ``period_tag`` from ``smk`` (falling back to workflow config or positional
+    inputs/outputs), merges any ``smk.params`` overrides on top of
+    ``config["heatwave_indices"]``, and executes the heatwave calculation.
+
+    Args:
+        smk: Snakemake execution context (e.g., ``snakemake``) exposing
+            ``input``, ``output``, ``params``, ``wildcards``, and ``config``.
+
+    Raises:
+        FileNotFoundError: If either input NetCDF file does not exist.
+        RuntimeError: If opening either NetCDF dataset fails.
+        ValueError: If datasets are invalid or lack overlapping time/year
+            coordinates.
+        OSError: If writing output files fails.
+    """
     cfg = getattr(smk, "config", {}) or {}
     hw_cfg = cfg.get("heatwave_indices", {}) if isinstance(cfg, dict) else {}
 
@@ -446,6 +699,16 @@ def run_from_snakemake(smk: Any) -> None:
 
 
 def parse_args() -> argparse.Namespace:
+    """Parse CLI arguments for the standalone heatwave indices script.
+
+    Defines required NetCDF input/output paths (``--tx-file``, ``--rh-file``,
+    ``--out-dir``) and optional configuration flags controlling
+    ``period_tag``, cooling-season bounds, base temperature, Humidex backend
+    and model, annual aggregations, and cooling-season masks.
+
+    Returns:
+        An ``argparse.Namespace`` containing the parsed CLI arguments.
+    """
     parser = argparse.ArgumentParser(
         description="Compute annual CDD, Humidex, and simplified WBGT indices from TX and RH NetCDF files."
     )
@@ -466,6 +729,20 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
+    """CLI entry point for computing heatwave indices from NetCDF inputs.
+
+    Initializes logging via :func:`configure_logging`, parses CLI options with
+    :func:`parse_args`, maps them into a ``settings`` dictionary, and invokes
+    :func:`run_heatwave_indices`.
+
+    Raises:
+        SystemExit: If CLI argument parsing fails or ``--help`` is requested.
+        FileNotFoundError: If either input NetCDF file does not exist.
+        RuntimeError: If opening either NetCDF dataset fails.
+        ValueError: If datasets are invalid or lack overlapping time/year
+            coordinates.
+        OSError: If writing output files fails.
+    """
     configure_logging()
     args = parse_args()
     settings = {

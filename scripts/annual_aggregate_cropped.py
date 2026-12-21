@@ -1,9 +1,33 @@
+"""Batch-aggregate Snakemake NetCDF climate files into annual summaries.
+
+Converts precipitation flux to mm/day (summed to mm/year) or Kelvin temperature
+fields to Celsius (averaged annually), preserves metadata, and writes outputs.
+"""
+
 from pathlib import Path
 import numpy as np
 import xarray as xr
 
 
 def open_ds(nc_path: Path) -> xr.Dataset:
+    """Open a NetCDF dataset with decoded times and validate basic structure.
+
+    Checks that the dataset contains at least one data variable and exposes a
+    ``time`` dimension or coordinate, closing the file handle before raising if
+    either check fails.
+
+    Args:
+        nc_path: Path to the NetCDF file to open.
+
+    Returns:
+        An opened ``xarray.Dataset`` containing data variables and a ``time``
+        dimension or coordinate.
+
+    Raises:
+        ValueError: If the dataset has no ``data_vars`` or lacks a ``time``
+            coordinate/dimension.
+        OSError: If the file cannot be opened or read by xarray.
+    """
     ds = xr.open_dataset(nc_path, decode_times=True)
 
     if len(ds.data_vars) == 0:
@@ -18,9 +42,19 @@ def open_ds(nc_path: Path) -> xr.Dataset:
 
 
 def is_temperature_var(var_name: str, da: xr.DataArray) -> bool:
-    """
-    Identify temperature variables by units, standard_name/long_name,
-    or variable name tokens.
+    """ Identify temperature variables by units, metadata names, or name tokens.
+
+    Checks CF/NetCDF metadata attributes (``units``, ``standard_name``, and
+    ``long_name``) first, then falls back to substring matching on
+    ``var_name`` (``temp``, ``temperature``, or ``tas``).
+
+    Args:
+        var_name: Name of the variable associated with ``da``.
+        da: ``xarray.DataArray`` whose attributes are inspected.
+
+    Returns:
+        ``True`` if the variable appears to represent temperature, otherwise
+        ``False``.
     """
     units = str(da.attrs.get("units", "")).strip().lower()
     stdn = str(da.attrs.get("standard_name", "")).lower()
@@ -38,6 +72,20 @@ def is_temperature_var(var_name: str, da: xr.DataArray) -> bool:
 
 
 def convert_temperature_k_to_c(da: xr.DataArray, kelvin_to_c: float) -> xr.DataArray:
+    """Convert a temperature DataArray from Kelvin to Celsius.
+
+    Subtracts ``kelvin_to_c`` from ``da``, copies existing metadata attributes,
+    sets ``units`` to ``"C"``, and appends ``"(converted to Celsius)"`` to
+    ``long_name`` (or uses a default label if ``long_name`` is absent).
+
+    Args:
+        da: Input ``xarray.DataArray`` in Kelvin.
+        kelvin_to_c: Offset subtracted from ``da`` to obtain Celsius (typically
+            ``273.15``).
+
+    Returns:
+        A new ``xarray.DataArray`` with Celsius values and updated metadata.
+    """
     out = da - kelvin_to_c
     out.attrs = dict(da.attrs)
     out.attrs["units"] = "C"
@@ -51,9 +99,21 @@ def convert_temperature_k_to_c(da: xr.DataArray, kelvin_to_c: float) -> xr.DataA
 
 
 def to_celsius_if_needed(da: xr.DataArray, kelvin_to_c: float) -> xr.DataArray:
-    """
-    Safely convert temperature to Celsius: check units first, and only use
-    the sample-mean heuristic when units are missing.
+    """Convert a temperature DataArray to Celsius when Kelvin is indicated.
+
+    Checks ``units`` metadata first (``"k"`` or ``"kelvin"``). When ``units``
+    is missing or empty, falls back to a heuristic using the spatial mean of
+    the first ``time`` slice—converting if that mean is finite and greater than
+    100 (assuming Kelvin)—and otherwise returns ``da`` unchanged.
+
+    Args:
+        da: Input ``xarray.DataArray`` representing temperature.
+        kelvin_to_c: Offset passed to :func:`convert_temperature_k_to_c` when
+            conversion is triggered.
+
+    Returns:
+        Converted ``xarray.DataArray`` in Celsius if Kelvin is detected, or the
+        original ``da`` unchanged.
     """
     units = str(da.attrs.get("units", "")).strip().lower()
 
@@ -72,8 +132,22 @@ def to_celsius_if_needed(da: xr.DataArray, kelvin_to_c: float) -> xr.DataArray:
 
 
 def infer_constant_timestep_seconds(time_coord: xr.DataArray) -> float:
-    """
-    Compute constant time step in seconds.
+    """Infer and validate a constant time step in seconds from a time coordinate.
+
+    Computes consecutive differences along ``time_coord``, converts them to
+    seconds, and verifies that all steps match the first step within floating-point
+    tolerance.
+
+    Args:
+        time_coord: One-dimensional ``xarray.DataArray`` containing datetime-like
+            or timedelta-compatible coordinate values.
+
+    Returns:
+        Constant interval duration in seconds.
+
+    Raises:
+        ValueError: If ``time_coord`` has fewer than two values or if the time
+            steps are not uniform.
     """
     time_values = time_coord.values
 
@@ -96,7 +170,29 @@ def convert_precip_flux_to_mm_per_timestep(
     da: xr.DataArray,
     temporal: str,
 ) -> xr.DataArray:
-    """Convert daily-mean precipitation flux to mm per day."""
+    """Convert daily-mean precipitation flux from mass flux to mm/day.
+
+    Validates that ``da`` carries expected precipitation-flux units, matches
+    ``temporal == "daily_mean"``, and has a non-empty ``time`` dimension.
+    Multiplies values by ``86400`` (seconds per day), casts to ``float32``,
+    copies existing metadata attributes, and updates ``units`` and
+    ``long_name``.
+
+    Args:
+        da: Input ``xarray.DataArray`` containing daily-mean precipitation flux
+            (expected units: ``kg m-2 s-1``, ``kg m^-2 s^-1``, ``kg/m^2/s``,
+            or ``kg m**-2 s**-1``).
+        temporal: Temporal resolution identifier; must be ``"daily_mean"``.
+
+    Returns:
+        A new ``xarray.DataArray`` in ``float32`` with values in ``mm/day``
+        and updated metadata attributes.
+
+    Raises:
+        ValueError: If ``units`` is not in the supported flux set,
+            ``temporal`` is not ``"daily_mean"``, or the ``time`` dimension
+            is empty.
+    """
     units = str(da.attrs.get("units", "")).strip().lower()
     expected_units = {
         "kg m-2 s-1",
@@ -134,6 +230,30 @@ def annual_aggregate_all_vars_to_file(
     temporal: str,
     kelvin_to_c: float,
 ):
+    """Aggregate all variables in a NetCDF file to annual summaries and save.
+
+    Opens ``nc_path`` via :func:`open_ds`, converts precipitation flux to
+    ``mm/day`` before summing to ``mm/year`` (or converts Kelvin temperature
+    fields to Celsius before averaging annually), preserves variable and
+    dataset metadata, creates parent directories if needed, and writes the
+    output NetCDF file.
+
+    Args:
+        nc_path: Path to the input NetCDF file.
+        out_path: Destination path for the aggregated annual NetCDF file.
+        is_precip_file: Whether the dataset represents precipitation flux
+            requiring daily conversion and annual summation.
+        temporal: Temporal resolution identifier passed to
+            :func:`convert_precip_flux_to_mm_per_timestep` (e.g.,
+            ``"daily_mean"``).
+        kelvin_to_c: Offset used when converting Kelvin temperature variables to
+            Celsius.
+
+    Raises:
+        ValueError: If the input dataset fails validation in :func:`open_ds`
+            or precipitation unit/temporal checks fail.
+        OSError: If reading the input or writing ``out_path`` fails.
+    """
     ds = open_ds(nc_path)
     out_vars = {}
 
@@ -173,6 +293,20 @@ def annual_aggregate_all_vars_to_file(
 
 
 def main():
+    """Run annual aggregation across all Snakemake input NetCDF files.
+
+    Reads input/output paths, precipitation filename, temporal mode, and the
+    Kelvin-to-Celsius offset from ``snakemake`` and ``snakemake.config``.
+    Verifies all input files exist before aggregating each dataset to its
+    corresponding output file via :func:`annual_aggregate_all_vars_to_file`.
+
+    Raises:
+        FileNotFoundError: If one or more input NetCDF files are missing on
+            disk.
+        KeyError: If ``kelvin_to_c`` is missing from ``snakemake.config``.
+        ValueError: If input validation or unit conversion fails during
+            aggregation.
+    """
     cfg = snakemake.config
 
     in_files = [Path(p) for p in snakemake.input.nc_files]

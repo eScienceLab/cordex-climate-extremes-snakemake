@@ -1,3 +1,8 @@
+"""Compute spatial-mean annual time series and optional Plotly PNG plots for heatwave indices.
+
+Reads converted lat/lon NetCDF fields for CDD, HUMIDEX, and WBGT, exports
+per-variable and merged CSV/TSV series, and runs under Snakemake wildcards.
+"""
 from pathlib import Path
 import numpy as np
 import pandas as pd
@@ -26,6 +31,20 @@ DEFAULT_SUFFIXES = {
 
 
 def scenario_suffix(scenario: str, overrides: dict | None = None) -> str:
+    """Resolve the output suffix string for a climate scenario name.
+
+    Checks ``overrides`` first, then ``DEFAULT_SUFFIXES``, and finally falls
+    back to normalizing ``scenario`` by removing dots and replacing hyphens
+    with underscores.
+
+    Args:
+        scenario: Climate scenario identifier (e.g., ``"rcp_4.5"``).
+        overrides: Optional mapping of scenario names to custom suffix
+            strings.
+
+    Returns:
+        Normalized scenario suffix string.
+    """
     if overrides and scenario in overrides:
         return str(overrides[scenario])
     if scenario in DEFAULT_SUFFIXES:
@@ -34,6 +53,21 @@ def scenario_suffix(scenario: str, overrides: dict | None = None) -> str:
 
 
 def find_variable(ds: xr.Dataset, possible_vars: list[str]) -> str:
+    """Return the first matching variable name present in a Dataset.
+
+    Iterates through ``possible_vars`` in order and returns the first key
+    found in ``ds.data_vars``.
+
+    Args:
+        ds: Input ``xarray.Dataset`` to search.
+        possible_vars: Ordered candidate variable names to look for.
+
+    Returns:
+        Matching variable name from ``ds.data_vars``.
+
+    Raises:
+        ValueError: If none of ``possible_vars`` exist in ``ds.data_vars``.
+    """
     for var in possible_vars:
         if var in ds.data_vars:
             return var
@@ -43,6 +77,23 @@ def find_variable(ds: xr.Dataset, possible_vars: list[str]) -> str:
 
 
 def get_time_years(ds: xr.Dataset, da: xr.DataArray) -> np.ndarray:
+    """Extract integer calendar years from a DataArray's ``time`` or ``year`` axis.
+
+    Inspects ``da.dims`` and returns parsed years from ``ds["time"]`` when
+    ``"time"`` is present, or integer values from ``ds["year"]`` when
+    ``"year"`` is present.
+
+    Args:
+        ds: Dataset containing the ``time`` or ``year`` coordinate.
+        da: DataArray whose dimensions determine which coordinate to read.
+
+    Returns:
+        1D NumPy array of integer years.
+
+    Raises:
+        ValueError: If ``da`` has neither a ``"time"`` nor a ``"year"``
+            dimension.
+    """
     if "time" in da.dims:
         return pd.to_datetime(ds["time"].values).year
     if "year" in da.dims:
@@ -51,6 +102,27 @@ def get_time_years(ds: xr.Dataset, da: xr.DataArray) -> np.ndarray:
 
 
 def spatial_mean(da: xr.DataArray, use_area_weights: bool = False) -> xr.DataArray:
+    """Compute a spatial mean while preserving the ``time`` or ``year`` axis.
+
+    Squeezes singleton dimensions, identifies ``"time"`` or ``"year"`` as the
+    temporal axis, and averages over all remaining spatial dimensions—using
+    cosine-of-latitude weighting when ``use_area_weights`` is true and both
+    ``"lat"`` and ``"lon"`` are present.
+
+    Args:
+        da: Input ``xarray.DataArray`` with a ``"time"`` or ``"year"``
+            dimension.
+        use_area_weights: Whether to weight ``("lat", "lon")`` averages by
+            ``cos(lat)`` when both coordinates are available.
+
+    Returns:
+        Spatially averaged ``DataArray`` (or ``da`` squeezed if no spatial
+        dimensions remain).
+
+    Raises:
+        ValueError: If ``da`` lacks both ``"time"`` and ``"year"``
+            dimensions.
+    """
     da = da.squeeze(drop=True)
     time_dim = "time" if "time" in da.dims else "year" if "year" in da.dims else None
     if time_dim is None:
@@ -78,6 +150,28 @@ def save_plot(
     scale: int,
     source_annotation: str,
 ) -> None:
+    """Render and export an annual spatial-mean time-series plot as PNG.
+
+    Builds a Plotly figure using either a line-with-markers trace (when
+    ``plot_kind == "line"``) or a bar trace, applies layout dimensions and an
+    optional source annotation, and writes the image via Kaleido/Orca.
+
+    Args:
+        years: Sequence of year labels for the x-axis.
+        values: Sequence of numeric values for the y-axis.
+        clean_name: Display label for the series and y-axis.
+        scenario: Climate scenario identifier included in the plot title.
+        out_png: Destination path for the exported PNG image.
+        plot_kind: Plot style selector (``"line"`` or ``"bar"``).
+        width: Figure width in pixels.
+        height: Figure height in pixels.
+        scale: Image export resolution multiplier.
+        source_annotation: Optional footer annotation text; omitted when empty.
+
+    Raises:
+        OSError: If writing the PNG image fails.
+        ValueError: If Plotly rejects the figure layout or image export backend.
+    """
     fig = go.Figure()
     if plot_kind == "line":
         fig.add_trace(go.Scatter(x=years, y=values, mode="lines+markers", name=clean_name))
@@ -109,6 +203,24 @@ def save_plot(
 
 
 def run_scenario(scenario: str, cfg: dict, hw_periods_cfg: dict) -> None:
+    """Export spatial-mean time-series tables and optional PNG plots for a scenario.
+
+    Reads converted NetCDF files for each configured heatwave index, computes
+    1D spatial means (optionally latitude-weighted), logs summary statistics,
+    writes per-variable TSV files, merges all series on ``Year`` into CSV and
+    TSV exports, and optionally saves Plotly PNG charts via :func:`save_plot`.
+
+    Args:
+        scenario: Climate scenario identifier matching input/output directories.
+        cfg: Module configuration mapping (e.g., ``heatwave_timeseries_cdd_humidex_wbgt``).
+        hw_periods_cfg: Shared ``heatwave_periods`` configuration dictionary.
+
+    Raises:
+        FileNotFoundError: If a required converted NetCDF file is missing.
+        ValueError: If no matching variable exists, time/year axes are missing,
+            or the reduced series is not 1D.
+        OSError: If writing output tables or PNG files fails.
+    """
     out_root = Path(hw_periods_cfg.get("out_root", "output_final_merged"))
     target_subdir = cfg.get("target_subdir", hw_periods_cfg.get("out_folder_name", "heatwave_output_1_3"))
     out_folder_name = cfg.get("out_folder_name", "timeseries_plots_CDD_HUMIDEX_WBGT")

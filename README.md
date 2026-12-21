@@ -2,6 +2,22 @@
 
 This repository contains a Snakemake workflow for downloading, cropping, merging, and aggregating CORDEX climate data.
 
+## Pipeline Overview 
+
+This workflow automates a 20-stage climate-projection analysis originally prototyped as a [Jupyter notebook](https://github.com/eScienceLab/ClimateAdapt4EOSC-Toolkits-Sandbox/blob/main/copernicus_down_english.ipynb) for EURO-CORDEX daily datasets (`ichec_ec_earth` / `knmi_racmo22e`, `rcp_4.5` and `rcp_8.5`) over a configurable bounding box:
+
+1. **Download, crop & annual aggregation (early cells):** Fetches CDS variables, subsets to `lat_min`/`lat_max`/`lon_min`/`lon_max`, and builds annual means/sums and spatial-mean time series.
+2. **Temperature, precipitation & WSDI indices (middle cells):** Computes extreme indices (including `SU`, `HD`, `TR`, `Rx5day`, `R20mm`, `CDD`, and `WSDI`), merges per-scenario tables, and generates multi-scenario comparison charts.
+3. **Heatwave & thermal-comfort indices (Cells 16–17):** Produces `CDD_cooling`, `HUMIDEX`, and `WBGT_simple` outputs (spatial means, point tables, and NetCDF fields) for configured slices.
+4. **Lat/lon standardisation & time-series plots (Cells 18–19):** Normalises heatwave NetCDFs to `*_latlon_<suffix>.nc` and exports annual spatial-mean CSV/TXT tables and PNG plots for `CDD`, `HUMIDEX`, and `WBGT`.
+5. **Cross-scenario comparison (Cell 20):** Aligns `rcp_4.5` and `rcp_8.5` series by `Year`, reports missing values, writes combined/per-index CSV and TXT exports, and renders grouped bar PNGs.
+
+### Smoke Test vs. Production Runs
+`config/config.yaml` defaults to a short smoke-test window (`2005`–`2007`, `include_historical: false`, single `P1` and `HIST` slices). For full multi-decade runs (e.g., `1980`–`2099`), update `start_year`/`end_year`, `future_periods`, `heatwave_periods.scenarios`, and historical flags before running Snakemake.
+
+### Feature Toggles
+- Heatwave stages can be toggled independently in `config/config.yaml` via `include_heatwave_indices`, `include_heatwave_periods`, `include_heatwave_latlon`, `include_heatwave_timeseries_cdd_humidex_wbgt`, and `include_heatwave_compare_cdd_humidex_wbgt`.
+
 ## Setup & Installation
 
 Follow these steps to set up your environment and install dependencies.

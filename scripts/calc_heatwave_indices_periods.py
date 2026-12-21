@@ -1,3 +1,8 @@
+"""Compute multi-period annual heatwave indices (CDD_cooling, Humidex, WBGT_simple) from NetCDF TX/RH data.
+
+Supports both standalone CLI execution and Snakemake integration, exporting
+compressed NetCDF fields, spatial-mean time series, and point-level CSV/TXT tables.
+"""
 import argparse
 import logging
 from pathlib import Path
@@ -15,6 +20,12 @@ logger = logging.getLogger(__name__)
 
 
 def configure_logging() -> None:
+    """Configure root logging with timestamps, levels, and logger names.
+
+    Sets the default logging level to ``logging.INFO`` and applies a
+    ``"%(asctime)s [%(levelname)s] %(name)s: %(message)s"`` format via
+    :func:`logging.basicConfig`.
+    """
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -22,6 +33,27 @@ def configure_logging() -> None:
 
 
 def open_ds(nc_path: Path) -> xr.Dataset:
+    """Open a NetCDF dataset with decoded times and validate basic structure.
+
+    Checks that ``nc_path`` exists before opening it with ``xarray``, wraps
+    read/decode failures in a ``RuntimeError``, and verifies that the dataset
+    contains at least one data variable and a ``time`` dimension or
+    coordinate—closing the file handle before raising if validation fails.
+
+    Args:
+        nc_path: Path to the NetCDF file to open.
+
+    Returns:
+        An opened ``xarray.Dataset`` with decoded times, data variables, and a
+        ``time`` dimension or coordinate.
+
+    Raises:
+        FileNotFoundError: If ``nc_path`` does not exist on disk.
+        RuntimeError: If ``xarray.open_dataset`` fails with ``OSError`` or
+            ``ValueError``.
+        ValueError: If the dataset has no data variables or lacks a ``time``
+            dimension/coordinate.
+    """
     if not nc_path.exists():
         raise FileNotFoundError(f"NetCDF file not found: {nc_path.resolve()}")
 
@@ -42,6 +74,23 @@ def open_ds(nc_path: Path) -> xr.Dataset:
 
 
 def find_main_variable(ds: xr.Dataset, preferred_keywords: list[str] | None = None) -> str:
+    """Select the primary data variable containing a ``time`` dimension.
+
+    Filters ``ds.data_vars`` to variables with a ``"time"`` dimension, returns
+    it immediately if there is only one match, and otherwise ranks candidates
+    by counting case-insensitive matches against ``preferred_keywords``.
+
+    Args:
+        ds: Input ``xarray.Dataset`` to inspect.
+        preferred_keywords: Optional list of substrings used to score candidate
+            variable names when multiple time-indexed variables exist.
+
+    Returns:
+        Name of the selected variable in ``ds``.
+
+    Raises:
+        ValueError: If no variable in ``ds`` includes a ``"time"`` dimension.
+    """
     candidates = [v for v in ds.data_vars if "time" in ds[v].dims]
     if not candidates:
         raise ValueError(
@@ -60,6 +109,20 @@ def find_main_variable(ds: xr.Dataset, preferred_keywords: list[str] | None = No
 
 
 def to_celsius_if_needed(da: xr.DataArray) -> xr.DataArray:
+    """Convert a temperature DataArray from Kelvin to Celsius when needed.
+
+    Checks ``units`` metadata first (``"k"`` or ``"kelvin"``). When ``units``
+    is empty or missing, falls back to a heuristic using the spatial mean of
+    the first ``time`` slice—converting if it exceeds ``100.0``—and logs any
+    extraction errors at debug level before returning ``da`` unchanged.
+
+    Args:
+        da: Input ``xarray.DataArray`` representing temperature.
+
+    Returns:
+        A new ``xarray.DataArray`` in Celsius with ``units`` set to ``"C"`` if
+        Kelvin is detected, or ``da`` unchanged otherwise.
+    """
     units = str(da.attrs.get("units", "")).strip().lower()
 
     if units in {"k", "kelvin"}:
@@ -83,6 +146,21 @@ def to_celsius_if_needed(da: xr.DataArray) -> xr.DataArray:
 
 
 def rh_to_percent_if_needed(da: xr.DataArray) -> xr.DataArray:
+    """Convert fractional relative humidity to percentage when needed.
+
+    Returns ``da`` unchanged if ``units`` metadata already indicates percent
+    (``"%"``, ``"percent"``, or ``"percentage"``). Otherwise inspects the
+    maximum value across ``da`` and scales by ``100.0`` (updating ``units`` to
+    ``"%"``) if that maximum is at most ``1.5``, logging any inspection errors
+    at debug level.
+
+    Args:
+        da: Input ``xarray.DataArray`` representing relative humidity.
+
+    Returns:
+        A ``DataArray`` in percent units if fractional scaling was applied, or
+        ``da`` unchanged otherwise.
+    """
     units = str(da.attrs.get("units", "")).strip().lower()
 
     if units in {"%", "percent", "percentage"}:
@@ -102,6 +180,22 @@ def rh_to_percent_if_needed(da: xr.DataArray) -> xr.DataArray:
 
 
 def annual_aggregate(da: xr.DataArray, how: str) -> xr.DataArray:
+    """Aggregate a time-indexed DataArray to annual values.
+
+    Groups ``da`` by ``time.year`` and reduces along ``time`` ignoring ``NaN``
+    values using ``"mean"``, ``"max"``, or ``"sum"`` (case-insensitive,
+    whitespace-trimmed).
+
+    Args:
+        da: Input ``xarray.DataArray`` with a ``time`` coordinate.
+        how: Aggregation method name (``"mean"``, ``"max"``, or ``"sum"``).
+
+    Returns:
+        An ``xarray.DataArray`` indexed by ``year``.
+
+    Raises:
+        ValueError: If ``how`` is not one of the supported aggregation methods.
+    """
     agg = how.lower().strip()
     if agg == "mean":
         return da.groupby("time.year").mean("time", skipna=True)
@@ -115,12 +209,44 @@ def annual_aggregate(da: xr.DataArray, how: str) -> xr.DataArray:
 def apply_cooling_season_mask(
     da: xr.DataArray, cooling_start: str, cooling_end: str
 ) -> xr.DataArray:
+    """Mask a time-indexed DataArray to dates within the cooling season.
+
+    Formats ``da["time"]`` as ``"%m-%d"`` strings, builds a boolean mask for
+    dates falling inclusively between ``cooling_start`` and ``cooling_end``,
+    and applies it with :meth:`xarray.DataArray.where` (setting outside dates
+    to ``NaN``).
+
+    Args:
+        da: Input ``xarray.DataArray`` with a datetime-like ``time``
+            coordinate.
+        cooling_start: Inclusive start date formatted as ``"MM-DD"`` (e.g.,
+            ``"05-01"``).
+        cooling_end: Inclusive end date formatted as ``"MM-DD"`` (e.g.,
+            ``"09-30"``).
+
+    Returns:
+        A masked ``xarray.DataArray`` retaining values inside the cooling
+        season and ``NaN`` elsewhere.
+    """
     mmdd = da["time"].dt.strftime("%m-%d")
     mask = (mmdd >= cooling_start) & (mmdd <= cooling_end)
     return da.where(mask)
 
 
 def spatial_mean_over_non_year_dims(da: xr.DataArray) -> xr.DataArray:
+    """Average a DataArray over all dimensions except ``year``.
+
+    Computes a ``NaN``-ignoring mean across every dimension in ``da.dims``
+    other than ``"year"``. If ``"year"`` is the only dimension (or no other
+    dimensions exist), returns ``da`` unchanged.
+
+    Args:
+        da: Input ``xarray.DataArray`` to reduce.
+
+    Returns:
+        A ``DataArray`` averaged over non-``year`` dimensions, or ``da``
+        unchanged when no reduction dimensions remain.
+    """
     dims_to_mean = [d for d in da.dims if d != "year"]
     if dims_to_mean:
         return da.mean(dim=dims_to_mean, skipna=True)
@@ -128,6 +254,20 @@ def spatial_mean_over_non_year_dims(da: xr.DataArray) -> xr.DataArray:
 
 
 def period_for_year(year: int, periods: list[dict[str, Any]]) -> str:
+    """Resolve the climate period label corresponding to a given year.
+
+    Iterates through ``periods`` in order and returns the first matching
+    ``"period"`` label whose inclusive ``"start"`` and ``"end"`` bounds
+    contain ``year``. Returns ``"unknown"`` if no range matches.
+
+    Args:
+        year: Calendar year to classify.
+        periods: Sequence of period definitions, each containing ``"start"``,
+            ``"end"``, and ``"period"`` keys.
+
+    Returns:
+        Matching period label string, or ``"unknown"`` when outside all ranges.
+    """
     for p in periods:
         if int(p["start"]) <= int(year) <= int(p["end"]):
             return str(p["period"])
@@ -137,6 +277,26 @@ def period_for_year(year: int, periods: list[dict[str, Any]]) -> str:
 def annual_points_to_dataframe(
     da: xr.DataArray, periods: list[dict[str, Any]]
 ) -> pd.DataFrame:
+    """Convert an annual DataArray into a wide DataFrame with period labels.
+
+    Validates that ``da`` includes a ``"year"`` dimension, converts either the
+    1D series or all stacked spatial dimensions (renamed ``point_0``,
+    ``point_1``, ...) into a DataFrame with ``"Year"``, and inserts a
+    ``"Period"`` column at index 1 using :func:`period_for_year`.
+
+    Args:
+        da: Input ``xarray.DataArray`` indexed by ``"year"`` and optional
+            spatial dimensions.
+        periods: Period definitions forwarded to :func:`period_for_year` to
+            classify each year.
+
+    Returns:
+        A ``pandas.DataFrame`` containing ``"Year"``, ``"Period"``, and
+        either the series column or ``point_<idx>`` columns.
+
+    Raises:
+        ValueError: If ``da`` is missing the ``"year"`` dimension.
+    """
     if "year" not in da.dims:
         raise ValueError("DataArray is missing required 'year' dimension.")
 
@@ -156,6 +316,20 @@ def annual_points_to_dataframe(
 
 
 def save_single_series(df: pd.DataFrame, out_dir: Path, stem: str) -> None:
+    """Save a time-series DataFrame as comma-separated CSV and tab-separated TXT.
+
+    Writes ``df`` without row indices to ``<out_dir>/<stem>.csv`` and
+    ``<out_dir>/<stem>.txt``, then logs the saved filenames.
+
+    Args:
+        df: DataFrame containing the series to export.
+        out_dir: Directory where the output files are written (assumed to
+            exist).
+        stem: Base filename without extension used for both outputs.
+
+    Raises:
+        OSError: If writing either output file fails.
+    """
     out_csv = out_dir / f"{stem}.csv"
     out_txt = out_dir / f"{stem}.txt"
     df.to_csv(out_csv, index=False)
@@ -164,12 +338,36 @@ def save_single_series(df: pd.DataFrame, out_dir: Path, stem: str) -> None:
 
 
 def save_netcdf_compressed(ds: xr.Dataset, out_path: Path) -> None:
+    """Write an xarray Dataset to NetCDF using zlib compression.
+
+    Applies ``zlib=True`` and ``complevel=4`` encoding to every variable in
+    ``ds.data_vars``, closes the dataset handle deterministically via a
+    context manager, and logs the saved filename.
+
+    Args:
+        ds: Dataset to serialize to disk.
+        out_path: Destination NetCDF file path.
+
+    Raises:
+        OSError: If writing the NetCDF file fails.
+    """
     encoding = {var: {"zlib": True, "complevel": 4} for var in ds.data_vars}
     ds.to_netcdf(out_path, encoding=encoding)
     logger.info("Saved %s", out_path.name)
 
 
 def sort_and_remove_duplicate_years(da: xr.DataArray) -> xr.DataArray:
+    """Sort an annual DataArray by ``year`` and drop duplicate year entries.
+
+    Sorts ``da`` along ``"year"`` in ascending order and retains the first
+    occurrence of each unique year value using positional indexing.
+
+    Args:
+        da: Input ``xarray.DataArray`` indexed by a ``"year"`` coordinate.
+
+    Returns:
+        A deduplicated ``xarray.DataArray`` sorted by ``"year"``.
+    """
     da = da.sortby("year")
     values = da["year"].values
     _, unique_idx = np.unique(values, return_index=True)
@@ -178,6 +376,23 @@ def sort_and_remove_duplicate_years(da: xr.DataArray) -> xr.DataArray:
 
 
 def combine_dataarrays(dataarrays: list[xr.DataArray]) -> xr.DataArray:
+    """Concatenate annual DataArrays along ``year`` and deduplicate years.
+
+    Joins ``dataarrays`` with an outer alignment along ``"year"`` using minimal
+    coordinate merging and ``"override"`` compatibility, then delegates to
+    :func:`sort_and_remove_duplicate_years`.
+
+    Args:
+        dataarrays: Non-empty sequence of annual ``xarray.DataArray`` objects
+            to concatenate.
+
+    Returns:
+        A combined ``xarray.DataArray`` sorted by ``"year"`` with unique
+        years.
+
+    Raises:
+        ValueError: If ``dataarrays`` is empty or cannot be concatenated.
+    """
     combined = xr.concat(
         dataarrays,
         dim="year",
@@ -191,6 +406,35 @@ def combine_dataarrays(dataarrays: list[xr.DataArray]) -> xr.DataArray:
 def compute_heatwave_indices_for_period(
     period_info: dict[str, Any], settings: dict[str, Any]
 ) -> dict[str, xr.DataArray]:
+    """Compute annual heatwave indices for a single climate period.
+
+    Opens the period's TX and RH NetCDF files, normalizes units, aligns and
+    subsets the time axis to ``[start, end]`` inclusive, computes daily and
+    annual ``CDD_cooling``, ``Humidex`` (via ``pythermalcomfort`` or
+    ``thermofeel``), and ``WBGT_simple``, applies optional cooling-season
+    masks, and returns materialized annual ``DataArray`` objects before
+    closing the input datasets.
+
+    Args:
+        period_info: Mapping with ``"period"``, ``"start"``, ``"end"``,
+            ``"tx_path"``, and ``"rh_path"`` entries for the target period.
+        settings: Configuration overrides for ``tbase_c``, ``cooling_start``,
+            ``cooling_end``, ``humidex_engine``, ``humidex_model``,
+            ``annual_agg_humidex``, ``annual_agg_wbgt``,
+            ``apply_cooling_season_to_humidex``, and
+            ``apply_cooling_season_to_wbgt``.
+
+    Returns:
+        Dictionary mapping ``"CDD_cooling"``, ``"Humidex"``, and
+        ``"WBGT_simple"`` to loaded annual ``xarray.DataArray`` objects.
+
+    Raises:
+        FileNotFoundError: If either input NetCDF file does not exist.
+        RuntimeError: If opening either NetCDF dataset fails.
+        ValueError: If variables/time coordinates are missing, datasets have no
+            overlapping time steps, no steps fall in ``[start, end]``, or
+            ``humidex_engine`` is unsupported.
+    """
     period_label = str(period_info["period"])
     start_year = int(period_info["start"])
     end_year = int(period_info["end"])
@@ -337,6 +581,26 @@ def build_periods_from_config(
     tx_prefix: str,
     rh_prefix: str,
 ) -> list[dict[str, Any]]:
+    """Build period metadata specifications for a given climate scenario.
+
+    Uses explicit scenario period definitions from ``hw_cfg["scenarios"]`` when
+    present, resolving per-period ``tx_path`` and ``rh_path`` entries (or
+    defaulting them under ``hist_dir`` or ``crop_dir``). Otherwise falls back
+    to default ``HIST`` (1980–2004), ``P1`` (2025–2049), and ``P2``
+    (2075–2099) period definitions.
+
+    Args:
+        hw_cfg: Heatwave configuration dictionary containing optional
+            ``"hist_dir"`` and ``"scenarios"`` mappings.
+        scenario_name: Key identifying the target scenario in ``hw_cfg["scenarios"]``
+            and fallback ``output_cropped_<scenario_name>`` directory.
+        tx_prefix: Filename prefix for daily maximum temperature NetCDF files.
+        rh_prefix: Filename prefix for relative humidity NetCDF files.
+
+    Returns:
+        A list of period dictionaries, each containing ``"period"``,
+        ``"start"``, ``"end"``, ``"tx_path"``, and ``"rh_path"`` keys.
+    """
     hist_dir = Path(hw_cfg.get("hist_dir", "output_cropped"))
     scenarios = hw_cfg.get("scenarios", {})
     scen_cfg = scenarios.get(scenario_name)
@@ -391,6 +655,31 @@ def run_scenario(
     periods: list[dict[str, Any]],
     settings: dict[str, Any],
 ) -> None:
+    """Compute, combine, and export annual heatwave indices for a scenario.
+
+    Iterates over ``periods``, validates input TX/RH NetCDF availability
+    (raising ``FileNotFoundError`` when ``require_all_periods`` is true or
+    skipping missing periods with a warning), computes per-period indices via
+    :func:`compute_heatwave_indices_for_period`, concatenates and deduplicates
+    annual fields, and exports spatial-mean CSV/TXT tables, compressed NetCDF
+    datasets, and point-level tables.
+
+    Args:
+        scenario_name: Name of the climate scenario being processed.
+        out_dir: Directory where tabular and NetCDF scenario outputs are saved.
+        periods: Sequence of period specification dicts passed to
+            :func:`compute_heatwave_indices_for_period`.
+        settings: Scenario configuration overrides for ``require_all_periods``,
+            ``tbase_c``, ``cooling_start``, ``cooling_end``,
+            ``annual_agg_humidex``, and ``annual_agg_wbgt``.
+
+    Raises:
+        FileNotFoundError: If required TX/RH files are missing and
+            ``require_all_periods`` is enabled.
+        ValueError: If no periods are processed, if annual ``year`` axes
+            disagree across indices, or if datasets lack required coordinates.
+        OSError: If writing CSV, TXT, or NetCDF outputs fails.
+    """
     require_all_periods = bool(settings.get("require_all_periods", True))
     tbase_c = float(settings.get("tbase_c", 26.0))
     cooling_start = str(settings.get("cooling_start", "05-01"))
@@ -590,6 +879,24 @@ def run_scenario(
 
 
 def run_from_snakemake(smk: Any) -> None:
+    """Execute the heatwave scenario pipeline from a Snakemake rule object.
+
+    Extracts ``heatwave_periods`` settings and TX/RH filename prefixes from
+    ``smk.config``, resolves the scenario name from ``smk.params.scenario`` or
+    ``smk.wildcards.scenario`` (defaulting to ``"rcp_4.5"``), determines the
+    output directory from ``params.out_dir``, ``output.combined_csv``, or a
+    configured fallback path, and runs :func:`run_scenario`.
+
+    Args:
+        smk: Snakemake execution context object exposing ``config``,
+            ``params``, ``wildcards``, and ``output`` attributes.
+
+    Raises:
+        FileNotFoundError: If required TX/RH files are missing and
+            ``require_all_periods`` is enabled.
+        ValueError: If no periods are processed or dataset alignment fails.
+        OSError: If writing scenario outputs fails.
+    """
     cfg = getattr(smk, "config", {}) or {}
     hw_cfg = cfg.get("heatwave_periods", {}) if isinstance(cfg, dict) else {}
     tx_prefix = str(cfg.get("tx_filename", "maximum_2m_temperature_in_the_last_24_hours"))
@@ -620,6 +927,16 @@ def run_from_snakemake(smk: Any) -> None:
 
 
 def parse_args() -> argparse.Namespace:
+    """Parse CLI arguments for standalone heatwave index computation.
+
+    Defines options for target scenarios, output/historical directories,
+    ``CDD_cooling`` baseline and cooling-season bounds, ``Humidex`` and
+    ``WBGT_simple`` engines/aggregations, optional cooling-season masking,
+    and missing-period handling.
+
+    Returns:
+        Parsed ``argparse.Namespace`` containing CLI configuration values.
+    """
     parser = argparse.ArgumentParser(
         description="Compute multi-period annual CDD_cooling, Humidex, and WBGT_simple indices."
     )
@@ -655,6 +972,18 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
+    """Run the standalone CLI heatwave index pipeline across scenarios.
+
+    Initializes logging, parses CLI arguments, constructs the configuration
+    dictionary and TX/RH filename prefixes, and executes
+    :func:`run_scenario` for each requested scenario under ``args.out_root``.
+
+    Raises:
+        FileNotFoundError: If required TX/RH files are missing and
+            ``--allow-missing-periods`` is not set.
+        ValueError: If no periods are processed or dataset alignment fails.
+        OSError: If writing scenario outputs fails.
+    """
     configure_logging()
     args = parse_args()
     tx_prefix = "maximum_2m_temperature_in_the_last_24_hours"
