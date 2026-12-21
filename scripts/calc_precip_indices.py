@@ -438,13 +438,30 @@ def annual_points_to_dataframe(da: xr.DataArray, periods: list[dict]) -> pd.Data
 
 
 def save_netcdf_compressed(ds: xr.Dataset, out_path: Path) -> None:
-    """Save a NetCDF dataset using zlib compression."""
+    """Write an xarray Dataset to NetCDF with zlib compression.
+
+    Args:
+        ds: Dataset to serialize.
+        out_path: Destination NetCDF file path.
+    """
     encoding = {var: {"zlib": True, "complevel": 4} for var in ds.data_vars}
     ds.to_netcdf(out_path, encoding=encoding)
 
 
 def build_periods_for_scenario(cfg: dict, scenario_name: str) -> list[dict]:
-    """Build ordered period definitions and CROPPED precipitation file paths for a scenario."""
+    """Build ordered period specs and cropped precipitation file paths.
+
+    Includes the historical period when ``include_historical`` is enabled,
+    followed by each entry in ``future_periods``.
+
+    Args:
+        cfg: Pipeline configuration dictionary.
+        scenario_name: Climate scenario identifier (e.g., ``"rcp_4.5"``).
+
+    Returns:
+        List of period dictionaries containing ``"period"``, ``"start"``,
+        ``"end"``, and ``"path"``.
+    """
     include_historical = bool(cfg.get("include_historical", False))
     hist_start = int(cfg.get("hist_start_year", cfg["start_year"]))
     hist_end = int(cfg.get("hist_end_year", cfg["end_year"]))
@@ -480,7 +497,23 @@ def build_periods_for_scenario(cfg: dict, scenario_name: str) -> list[dict]:
 
 
 def run_precip_indices(cfg: dict, scenario_name: str, out_dir: Path) -> None:
-    """Run precipitation indices calculation and export CSV, TXT, and NetCDF outputs."""
+    """Compute, combine, and export annual precipitation indices for a scenario.
+
+    Processes available periods via :func:`compute_indices_for_one_file`,
+    concatenates and deduplicates annual fields, verifies aligned year axes,
+    writes combined and per-index CSV/TXT spatial-mean and point tables, saves
+    a compressed NetCDF dataset, and prints diagnostic summaries.
+
+    Args:
+        cfg: Pipeline configuration dictionary.
+        scenario_name: Climate scenario identifier being processed.
+        out_dir: Output directory for exported tables and NetCDF files.
+
+    Raises:
+        FileNotFoundError: If a period file is missing and
+            ``require_all_periods`` is true.
+        ValueError: If no periods are processed or index year axes disagree.
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
     require_all_periods = bool(cfg.get("require_all_periods", False))
     r20_threshold = float(cfg.get("r20_threshold", 20.0))
