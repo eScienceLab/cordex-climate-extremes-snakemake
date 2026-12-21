@@ -1,3 +1,9 @@
+"""Batch-aggregate Snakemake NetCDF climate files into annual summaries.
+
+Converts precipitation flux to mm/day (summed to mm/year) or Kelvin temperature
+fields to Celsius (averaged annually), preserves metadata, and writes outputs.
+"""
+
 from pathlib import Path
 import numpy as np
 import xarray as xr
@@ -287,6 +293,20 @@ def annual_aggregate_all_vars_to_file(
 
 
 def main():
+    """Run annual aggregation across all Snakemake input NetCDF files.
+
+    Reads input/output paths, precipitation filename, temporal mode, and the
+    Kelvin-to-Celsius offset from ``snakemake`` and ``snakemake.config``.
+    Verifies all input files exist before aggregating each dataset to its
+    corresponding output file via :func:`annual_aggregate_all_vars_to_file`.
+
+    Raises:
+        FileNotFoundError: If one or more input NetCDF files are missing on
+            disk.
+        KeyError: If ``kelvin_to_c`` is missing from ``snakemake.config``.
+        ValueError: If input validation or unit conversion fails during
+            aggregation.
+    """
     cfg = snakemake.config
 
     in_files = [Path(p) for p in snakemake.input.nc_files]
