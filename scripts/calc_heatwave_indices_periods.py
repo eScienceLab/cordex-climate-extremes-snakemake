@@ -249,6 +249,20 @@ def spatial_mean_over_non_year_dims(da: xr.DataArray) -> xr.DataArray:
 
 
 def period_for_year(year: int, periods: list[dict[str, Any]]) -> str:
+    """Resolve the climate period label corresponding to a given year.
+
+    Iterates through ``periods`` in order and returns the first matching
+    ``"period"`` label whose inclusive ``"start"`` and ``"end"`` bounds
+    contain ``year``. Returns ``"unknown"`` if no range matches.
+
+    Args:
+        year: Calendar year to classify.
+        periods: Sequence of period definitions, each containing ``"start"``,
+            ``"end"``, and ``"period"`` keys.
+
+    Returns:
+        Matching period label string, or ``"unknown"`` when outside all ranges.
+    """
     for p in periods:
         if int(p["start"]) <= int(year) <= int(p["end"]):
             return str(p["period"])
@@ -258,6 +272,26 @@ def period_for_year(year: int, periods: list[dict[str, Any]]) -> str:
 def annual_points_to_dataframe(
     da: xr.DataArray, periods: list[dict[str, Any]]
 ) -> pd.DataFrame:
+    """Convert an annual DataArray into a wide DataFrame with period labels.
+
+    Validates that ``da`` includes a ``"year"`` dimension, converts either the
+    1D series or all stacked spatial dimensions (renamed ``point_0``,
+    ``point_1``, ...) into a DataFrame with ``"Year"``, and inserts a
+    ``"Period"`` column at index 1 using :func:`period_for_year`.
+
+    Args:
+        da: Input ``xarray.DataArray`` indexed by ``"year"`` and optional
+            spatial dimensions.
+        periods: Period definitions forwarded to :func:`period_for_year` to
+            classify each year.
+
+    Returns:
+        A ``pandas.DataFrame`` containing ``"Year"``, ``"Period"``, and
+        either the series column or ``point_<idx>`` columns.
+
+    Raises:
+        ValueError: If ``da`` is missing the ``"year"`` dimension.
+    """
     if "year" not in da.dims:
         raise ValueError("DataArray is missing required 'year' dimension.")
 
@@ -277,6 +311,20 @@ def annual_points_to_dataframe(
 
 
 def save_single_series(df: pd.DataFrame, out_dir: Path, stem: str) -> None:
+    """Save a time-series DataFrame as comma-separated CSV and tab-separated TXT.
+
+    Writes ``df`` without row indices to ``<out_dir>/<stem>.csv`` and
+    ``<out_dir>/<stem>.txt``, then logs the saved filenames.
+
+    Args:
+        df: DataFrame containing the series to export.
+        out_dir: Directory where the output files are written (assumed to
+            exist).
+        stem: Base filename without extension used for both outputs.
+
+    Raises:
+        OSError: If writing either output file fails.
+    """
     out_csv = out_dir / f"{stem}.csv"
     out_txt = out_dir / f"{stem}.txt"
     df.to_csv(out_csv, index=False)
@@ -285,6 +333,19 @@ def save_single_series(df: pd.DataFrame, out_dir: Path, stem: str) -> None:
 
 
 def save_netcdf_compressed(ds: xr.Dataset, out_path: Path) -> None:
+    """Write an xarray Dataset to NetCDF using zlib compression.
+
+    Applies ``zlib=True`` and ``complevel=4`` encoding to every variable in
+    ``ds.data_vars``, closes the dataset handle deterministically via a
+    context manager, and logs the saved filename.
+
+    Args:
+        ds: Dataset to serialize to disk.
+        out_path: Destination NetCDF file path.
+
+    Raises:
+        OSError: If writing the NetCDF file fails.
+    """
     encoding = {var: {"zlib": True, "complevel": 4} for var in ds.data_vars}
     ds.to_netcdf(out_path, encoding=encoding)
     logger.info("Saved %s", out_path.name)
