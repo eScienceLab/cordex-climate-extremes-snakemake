@@ -1,3 +1,9 @@
+"""Compute multi-period annual precipitation indices (R20mm, Rx5day, and CDD) from NetCDF files.
+
+Normalizes precipitation units and time steps to daily totals, aggregates
+spatial means and point tables, and exports compressed NetCDF, CSV, and TXT
+outputs under Snakemake execution.
+"""
 from pathlib import Path
 import numpy as np
 import pandas as pd
@@ -5,7 +11,21 @@ import xarray as xr
 
 
 def find_main_variable(ds: xr.Dataset) -> str:
-    """Identify the primary precipitation variable with a time dimension."""
+    """Identify the primary precipitation variable with a ``time`` dimension.
+
+    Filters ``ds.data_vars`` to variables containing ``"time"``, returns the
+    only candidate if unambiguous, and otherwise ranks matches by
+    case-insensitive precipitation keywords.
+
+    Args:
+        ds: Input ``xarray.Dataset`` to inspect.
+
+    Returns:
+        Name of the selected precipitation variable in ``ds``.
+
+    Raises:
+        ValueError: If no variable in ``ds`` includes a ``"time"`` dimension.
+    """
     candidates = [var for var in ds.data_vars if "time" in ds[var].dims]
     if not candidates:
         raise ValueError(
@@ -26,7 +46,21 @@ def find_main_variable(ds: xr.Dataset) -> str:
 
 
 def infer_constant_timestep_seconds(time_coord: xr.DataArray) -> float:
-    """Compute time step in seconds and require a constant step across the series."""
+    """Compute and validate a constant time step in seconds.
+
+    Supports both ``numpy.datetime64`` and ``cftime`` time coordinates,
+    requiring at least two steps and uniform spacing across the series.
+
+    Args:
+        time_coord: Coordinate or ``DataArray`` containing ordered time values.
+
+    Returns:
+        Constant time-step duration in seconds.
+
+    Raises:
+        ValueError: If fewer than two time steps exist or spacing is not
+            constant.
+    """
     time_values = time_coord.values
     if len(time_values) < 2:
         raise ValueError("Not enough time steps to infer time step.")
@@ -47,7 +81,22 @@ def infer_constant_timestep_seconds(time_coord: xr.DataArray) -> float:
 
 
 def convert_precip_to_daily_mm(da: xr.DataArray) -> xr.DataArray:
-    """Convert precipitation flux/amount/sub-daily series to daily precipitation (mm/day)."""
+    """Convert precipitation flux, amount, or sub-daily series to ``mm/day``.
+
+    Sorts ``da`` along ``"time"``, normalizes flux/amount/daily units,
+    aggregates sub-daily steps into ``1D`` totals, and updates ``units`` and
+    ``long_name`` metadata.
+
+    Args:
+        da: Input ``xarray.DataArray`` with a ``"time"`` dimension.
+
+    Returns:
+        Daily precipitation ``DataArray`` in ``mm/day``.
+
+    Raises:
+        ValueError: If ``"time"`` is missing, time spacing is non-constant, or
+            the time step exceeds 24 hours.
+    """
     if "time" not in da.dims:
         raise ValueError("Precipitation variable does not have a 'time' dimension.")
 
@@ -117,7 +166,18 @@ def convert_precip_to_daily_mm(da: xr.DataArray) -> xr.DataArray:
 
 
 def max_consecutive_dry_1d(arr_1d: np.ndarray, dry_threshold: float) -> float:
-    """Return the maximum run length of consecutive finite days with RR < dry_threshold."""
+    """Compute the longest run of consecutive finite values below ``dry_threshold``.
+
+    Resets the active dry streak whenever a value is non-finite or greater than
+    or equal to ``dry_threshold``.
+
+    Args:
+        arr_1d: 1D array of daily precipitation values.
+        dry_threshold: Upper bound (exclusive) defining a dry day.
+
+    Returns:
+        Maximum consecutive dry-day run length as a ``float``.
+    """
     max_run = 0
     current_run = 0
 
@@ -133,7 +193,24 @@ def max_consecutive_dry_1d(arr_1d: np.ndarray, dry_threshold: float) -> float:
 
 
 def compute_cdd_annual(rr: xr.DataArray, dry_threshold: float) -> xr.DataArray:
-    """Compute annual maximum consecutive dry days per spatial point."""
+    """Compute annual maximum consecutive dry days (CDD) per spatial point.
+
+    Groups daily precipitation ``rr`` by calendar year, reshapes each year's
+    spatial grid into 1D series, evaluates :func:`max_consecutive_dry_1d`,
+    and stacks the results into an annual ``DataArray``.
+
+    Args:
+        rr: Daily precipitation ``DataArray`` with ``"time"`` and at least one
+            spatial dimension.
+        dry_threshold: Precipitation threshold (in ``mm/day``) below which a
+            day counts as dry.
+
+    Returns:
+        Annual CDD ``DataArray`` indexed by ``"year"`` and spatial dimensions.
+
+    Raises:
+        ValueError: If ``rr`` has no spatial/point dimensions besides ``"time"``.
+    """
     other_dims = [d for d in rr.dims if d != "time"]
     if not other_dims:
         raise ValueError("No spatial/point dimension found besides 'time'.")
@@ -181,7 +258,29 @@ def compute_indices_for_one_file(
     r20_threshold: float,
     dry_threshold: float,
 ) -> dict[str, xr.DataArray]:
-    """Compute annual R20mm, Rx5day, and CDD for one precipitation NetCDF file."""
+    """Compute annual ``R20mm``, ``Rx5day``, and ``CDD`` for one NetCDF file.
+
+    Opens ``nc_path``, normalizes precipitation to daily ``mm/day``, subsets
+    to ``[start_year, end_year]`` inclusive, computes the three indices,
+    materializes them in memory, and closes the dataset handle.
+
+    Args:
+        nc_path: Path to the input precipitation NetCDF file.
+        start_year: First calendar year to include.
+        end_year: Last calendar year to include.
+        r20_threshold: Minimum daily precipitation (``mm/day``) for ``R20mm``.
+        dry_threshold: Maximum daily precipitation (``mm/day``) for dry days
+            in ``CDD``.
+
+    Returns:
+        Dictionary mapping ``"R20mm"``, ``"Rx5day"``, and ``"CDD"`` to
+        loaded annual ``xarray.DataArray`` objects.
+
+    Raises:
+        FileNotFoundError: If ``nc_path`` does not exist.
+        ValueError: If no variable has ``"time"``, time conversion fails, or
+            no records fall in ``[start_year, end_year]``.
+    """
     if not nc_path.exists():
         raise FileNotFoundError(f"Input file not found: {nc_path}")
 
@@ -235,7 +334,14 @@ def compute_indices_for_one_file(
 
 
 def sort_and_remove_duplicate_years(da: xr.DataArray) -> xr.DataArray:
-    """Sort along 'year' and keep the first occurrence of duplicate years."""
+    """Sort an annual DataArray by ``year`` and keep the first occurrence of duplicates.
+
+    Args:
+        da: Annual ``xarray.DataArray`` indexed by ``"year"``.
+
+    Returns:
+        Deduplicated ``DataArray`` ordered ascending by ``"year"``.
+    """
     da = da.sortby("year")
     values = da["year"].values
     _, unique_idx = np.unique(values, return_index=True)
@@ -244,7 +350,17 @@ def sort_and_remove_duplicate_years(da: xr.DataArray) -> xr.DataArray:
 
 
 def combine_dataarrays(dataarrays: list[xr.DataArray]) -> xr.DataArray:
-    """Concatenate annual DataArrays across periods and deduplicate years."""
+    """Concatenate annual DataArrays along ``year`` and deduplicate years.
+
+    Uses outer alignment with minimal coordinate merging and ``"override"``
+    compatibility before delegating to :func:`sort_and_remove_duplicate_years`.
+
+    Args:
+        dataarrays: Non-empty list of annual ``xarray.DataArray`` objects.
+
+    Returns:
+        Combined ``DataArray`` sorted by ``"year"`` with unique years.
+    """
     combined = xr.concat(
         dataarrays,
         dim="year",
@@ -256,7 +372,15 @@ def combine_dataarrays(dataarrays: list[xr.DataArray]) -> xr.DataArray:
 
 
 def spatial_mean_over_non_year_dims(da: xr.DataArray) -> xr.DataArray:
-    """Compute spatial mean over all dimensions except 'year'."""
+    """Average a DataArray over all dimensions except ``year``.
+
+    Args:
+        da: Input ``xarray.DataArray``.
+
+    Returns:
+        Spatially averaged ``DataArray``, or ``da`` unchanged if no non-``year``
+        dimensions exist.
+    """
     dims_to_mean = [d for d in da.dims if d != "year"]
     if dims_to_mean:
         return da.mean(dim=dims_to_mean, skipna=True)
@@ -264,7 +388,16 @@ def spatial_mean_over_non_year_dims(da: xr.DataArray) -> xr.DataArray:
 
 
 def period_for_year(year: int, periods: list[dict]) -> str:
-    """Return period label (e.g., HIST, P1, P2) for a given year."""
+    """Map a calendar year to its matching climate period label.
+
+    Args:
+        year: Calendar year to classify.
+        periods: Sequence of period dicts with ``"start"``, ``"end"``, and
+            ``"period"`` keys.
+
+    Returns:
+        Matching period label, or ``"unknown"`` if no range matches.
+    """
     for p in periods:
         if p["start"] <= int(year) <= p["end"]:
             return p["period"]
@@ -272,7 +405,21 @@ def period_for_year(year: int, periods: list[dict]) -> str:
 
 
 def annual_points_to_dataframe(da: xr.DataArray, periods: list[dict]) -> pd.DataFrame:
-    """Convert an annual spatial DataArray into a Year x (Period + point_i) DataFrame."""
+    """Convert an annual spatial DataArray into a wide point-level DataFrame.
+
+    Stacks non-``"year"`` dimensions into ``point_0``, ``point_1``, ...
+    columns and prepends a ``"Period"`` column using :func:`period_for_year`.
+
+    Args:
+        da: Annual ``xarray.DataArray`` containing a ``"year"`` dimension.
+        periods: Period definitions used to assign ``"Period"`` labels.
+
+    Returns:
+        DataFrame indexed by ``"Year"`` with ``"Period"`` and point columns.
+
+    Raises:
+        ValueError: If ``da`` does not include a ``"year"`` dimension.
+    """
     if "year" not in da.dims:
         raise ValueError("DataArray does not have a 'year' dimension.")
 
