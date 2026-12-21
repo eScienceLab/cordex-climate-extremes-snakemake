@@ -4,6 +4,24 @@ import xarray as xr
 
 
 def open_ds(nc_path: Path) -> xr.Dataset:
+    """Open a NetCDF dataset with decoded times and validate basic structure.
+
+    Checks that the dataset contains at least one data variable and exposes a
+    ``time`` dimension or coordinate, closing the file handle before raising if
+    either check fails.
+
+    Args:
+        nc_path: Path to the NetCDF file to open.
+
+    Returns:
+        An opened ``xarray.Dataset`` containing data variables and a ``time``
+        dimension or coordinate.
+
+    Raises:
+        ValueError: If the dataset has no ``data_vars`` or lacks a ``time``
+            coordinate/dimension.
+        OSError: If the file cannot be opened or read by xarray.
+    """
     ds = xr.open_dataset(nc_path, decode_times=True)
 
     if len(ds.data_vars) == 0:
