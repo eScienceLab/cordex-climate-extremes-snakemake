@@ -36,9 +36,19 @@ def open_ds(nc_path: Path) -> xr.Dataset:
 
 
 def is_temperature_var(var_name: str, da: xr.DataArray) -> bool:
-    """
-    Identify temperature variables by units, standard_name/long_name,
-    or variable name tokens.
+    """ Identify temperature variables by units, metadata names, or name tokens.
+
+    Checks CF/NetCDF metadata attributes (``units``, ``standard_name``, and
+    ``long_name``) first, then falls back to substring matching on
+    ``var_name`` (``temp``, ``temperature``, or ``tas``).
+
+    Args:
+        var_name: Name of the variable associated with ``da``.
+        da: ``xarray.DataArray`` whose attributes are inspected.
+
+    Returns:
+        ``True`` if the variable appears to represent temperature, otherwise
+        ``False``.
     """
     units = str(da.attrs.get("units", "")).strip().lower()
     stdn = str(da.attrs.get("standard_name", "")).lower()
