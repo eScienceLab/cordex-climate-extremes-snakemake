@@ -1,3 +1,8 @@
+"""Compute spatial-mean annual time series and optional Plotly PNG plots for heatwave indices.
+
+Reads converted lat/lon NetCDF fields for CDD, HUMIDEX, and WBGT, exports
+per-variable and merged CSV/TSV series, and runs under Snakemake wildcards.
+"""
 from pathlib import Path
 import numpy as np
 import pandas as pd
