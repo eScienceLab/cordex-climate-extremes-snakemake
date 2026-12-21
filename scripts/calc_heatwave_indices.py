@@ -15,6 +15,12 @@ logger = logging.getLogger(__name__)
 
 
 def configure_logging() -> None:
+    """Configure root logging with timestamps, levels, and logger names.
+
+    Sets the default logging level to ``logging.INFO`` and applies a
+    ``"%(asctime)s [%(levelname)s] %(name)s: %(message)s"`` format via
+    :func:`logging.basicConfig`.
+    """
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -22,6 +28,27 @@ def configure_logging() -> None:
 
 
 def open_ds(nc_path: Path) -> xr.Dataset:
+    """Open a NetCDF dataset with decoded times and validate basic structure.
+
+    Checks that ``nc_path`` exists before opening it with ``xarray``, wraps
+    read/decode failures in a ``RuntimeError``, and verifies that the dataset
+    contains at least one data variable and a ``time`` dimension or
+    coordinate—closing the file handle before raising if validation fails.
+
+    Args:
+        nc_path: Path to the NetCDF file to open.
+
+    Returns:
+        An opened ``xarray.Dataset`` with decoded times, data variables, and a
+        ``time`` dimension or coordinate.
+
+    Raises:
+        FileNotFoundError: If ``nc_path`` does not exist on disk.
+        RuntimeError: If ``xarray.open_dataset`` fails with ``OSError`` or
+            ``ValueError``.
+        ValueError: If the dataset has no data variables or lacks a ``time``
+            dimension/coordinate.
+    """
     if not nc_path.exists():
         raise FileNotFoundError(f"Input NetCDF file not found: {nc_path.resolve()}")
 
@@ -42,6 +69,23 @@ def open_ds(nc_path: Path) -> xr.Dataset:
 
 
 def find_main_variable(ds: xr.Dataset, preferred_keywords: list[str] | None = None) -> str:
+    """Select the primary data variable containing a ``time`` dimension.
+
+    Filters ``ds.data_vars`` to variables with a ``"time"`` dimension, returns
+    it immediately if there is only one match, and otherwise ranks candidates
+    by counting case-insensitive matches against ``preferred_keywords``.
+
+    Args:
+        ds: Input ``xarray.Dataset`` to inspect.
+        preferred_keywords: Optional list of substrings used to score candidate
+            variable names when multiple time-indexed variables exist.
+
+    Returns:
+        Name of the selected variable in ``ds``.
+
+    Raises:
+        ValueError: If no variable in ``ds`` includes a ``"time"`` dimension.
+    """
     candidates = [v for v in ds.data_vars if "time" in ds[v].dims]
     if not candidates:
         raise ValueError(
@@ -60,6 +104,20 @@ def find_main_variable(ds: xr.Dataset, preferred_keywords: list[str] | None = No
 
 
 def to_celsius_if_needed(da: xr.DataArray) -> xr.DataArray:
+    """Convert a temperature DataArray from Kelvin to Celsius when needed.
+
+    Checks ``units`` metadata first (``"k"`` or ``"kelvin"``). When ``units``
+    is empty or missing, falls back to a heuristic using the spatial mean of
+    the first ``time`` slice—converting if it exceeds ``100.0``—and logs any
+    extraction errors at debug level before returning ``da`` unchanged.
+
+    Args:
+        da: Input ``xarray.DataArray`` representing temperature.
+
+    Returns:
+        A new ``xarray.DataArray`` in Celsius with ``units`` set to ``"C"`` if
+        Kelvin is detected, or ``da`` unchanged otherwise.
+    """
     units = str(da.attrs.get("units", "")).strip().lower()
 
     if units in {"k", "kelvin"}:
@@ -83,6 +141,21 @@ def to_celsius_if_needed(da: xr.DataArray) -> xr.DataArray:
 
 
 def rh_to_percent_if_needed(da: xr.DataArray) -> xr.DataArray:
+    """Convert fractional relative humidity to percentage when needed.
+
+    Returns ``da`` unchanged if ``units`` metadata already indicates percent
+    (``"%"``, ``"percent"``, or ``"percentage"``). Otherwise inspects the
+    maximum value across ``da`` and scales by ``100.0`` (updating ``units`` to
+    ``"%"``) if that maximum is at most ``1.5``, logging any inspection errors
+    at debug level.
+
+    Args:
+        da: Input ``xarray.DataArray`` representing relative humidity.
+
+    Returns:
+        A ``DataArray`` in percent units if fractional scaling was applied, or
+        ``da`` unchanged otherwise.
+    """
     units = str(da.attrs.get("units", "")).strip().lower()
 
     if units in {"%", "percent", "percentage"}:
@@ -102,6 +175,19 @@ def rh_to_percent_if_needed(da: xr.DataArray) -> xr.DataArray:
 
 
 def spatial_mean_over_non_year_dims(da: xr.DataArray) -> xr.DataArray:
+    """Average a DataArray over all dimensions except ``year``.
+
+    Computes a ``NaN``-ignoring mean across every dimension in ``da.dims``
+    other than ``"year"``. If ``"year"`` is the only dimension (or no other
+    dimensions exist), returns ``da`` unchanged.
+
+    Args:
+        da: Input ``xarray.DataArray`` to reduce.
+
+    Returns:
+        A ``DataArray`` averaged over non-``year`` dimensions, or ``da``
+        unchanged when no reduction dimensions remain.
+    """
     dims_to_mean = [d for d in da.dims if d != "year"]
     if dims_to_mean:
         return da.mean(dim=dims_to_mean, skipna=True)
@@ -109,6 +195,22 @@ def spatial_mean_over_non_year_dims(da: xr.DataArray) -> xr.DataArray:
 
 
 def annual_aggregate(da: xr.DataArray, how: str) -> xr.DataArray:
+    """Aggregate a time-indexed DataArray to annual values.
+
+    Groups ``da`` by ``time.year`` and reduces along ``time`` ignoring ``NaN``
+    values using ``"mean"``, ``"max"``, or ``"sum"`` (case-insensitive,
+    whitespace-trimmed).
+
+    Args:
+        da: Input ``xarray.DataArray`` with a ``time`` coordinate.
+        how: Aggregation method name (``"mean"``, ``"max"``, or ``"sum"``).
+
+    Returns:
+        An ``xarray.DataArray`` indexed by ``year``.
+
+    Raises:
+        ValueError: If ``how`` is not one of the supported aggregation methods.
+    """
     agg = how.lower().strip()
     if agg == "mean":
         return da.groupby("time.year").mean("time", skipna=True)
@@ -122,12 +224,50 @@ def annual_aggregate(da: xr.DataArray, how: str) -> xr.DataArray:
 def apply_cooling_season_mask(
     da: xr.DataArray, cooling_start: str, cooling_end: str
 ) -> xr.DataArray:
+    """Mask a time-indexed DataArray to dates within the cooling season.
+
+    Formats ``da["time"]`` as ``"%m-%d"`` strings, builds a boolean mask for
+    dates falling inclusively between ``cooling_start`` and ``cooling_end``,
+    and applies it with :meth:`xarray.DataArray.where` (setting outside dates
+    to ``NaN``).
+
+    Args:
+        da: Input ``xarray.DataArray`` with a datetime-like ``time``
+            coordinate.
+        cooling_start: Inclusive start date formatted as ``"MM-DD"`` (e.g.,
+            ``"05-01"``).
+        cooling_end: Inclusive end date formatted as ``"MM-DD"`` (e.g.,
+            ``"09-30"``).
+
+    Returns:
+        A masked ``xarray.DataArray`` retaining values inside the cooling
+        season and ``NaN`` elsewhere.
+    """
     mmdd = da["time"].dt.strftime("%m-%d")
     mask = (mmdd >= cooling_start) & (mmdd <= cooling_end)
     return da.where(mask)
 
 
 def annual_points_to_dataframe(da: xr.DataArray) -> pd.DataFrame:
+    """Convert an annual DataArray into a wide DataFrame of spatial points.
+
+    Validates that ``da`` has a ``"year"`` dimension. If no non-``year``
+    dimensions exist, converts the 1D series directly; otherwise stacks all
+    spatial dimensions into a ``point`` axis, renames columns to
+    ``point_0``, ``point_1``, ..., and returns a DataFrame with ``"year"``
+    reset to a ``"Year"`` column.
+
+    Args:
+        da: Input ``xarray.DataArray`` indexed by ``"year"`` and optional
+            spatial dimensions.
+
+    Returns:
+        A ``pandas.DataFrame`` containing ``"Year"`` and either the single
+        series column or ``point_<idx>`` columns.
+
+    Raises:
+        ValueError: If ``da`` is missing the ``"year"`` dimension.
+    """
     if "year" not in da.dims:
         raise ValueError("DataArray is missing required 'year' dimension.")
 
@@ -143,6 +283,20 @@ def annual_points_to_dataframe(da: xr.DataArray) -> pd.DataFrame:
 
 
 def save_single_series(df: pd.DataFrame, out_dir: Path, stem: str) -> None:
+    """Save a time-series DataFrame as comma-separated CSV and tab-separated TXT.
+
+    Writes ``df`` without row indices to ``<out_dir>/<stem>.csv`` and
+    ``<out_dir>/<stem>.txt``, then logs the saved filenames.
+
+    Args:
+        df: DataFrame containing the series to export.
+        out_dir: Directory where the output files are written (assumed to
+            exist).
+        stem: Base filename without extension used for both outputs.
+
+    Raises:
+        OSError: If writing either output file fails.
+    """
     out_csv = out_dir / f"{stem}.csv"
     out_txt = out_dir / f"{stem}.txt"
     df.to_csv(out_csv, index=False)
