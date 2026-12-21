@@ -164,7 +164,29 @@ def convert_precip_flux_to_mm_per_timestep(
     da: xr.DataArray,
     temporal: str,
 ) -> xr.DataArray:
-    """Convert daily-mean precipitation flux to mm per day."""
+    """Convert daily-mean precipitation flux from mass flux to mm/day.
+
+    Validates that ``da`` carries expected precipitation-flux units, matches
+    ``temporal == "daily_mean"``, and has a non-empty ``time`` dimension.
+    Multiplies values by ``86400`` (seconds per day), casts to ``float32``,
+    copies existing metadata attributes, and updates ``units`` and
+    ``long_name``.
+
+    Args:
+        da: Input ``xarray.DataArray`` containing daily-mean precipitation flux
+            (expected units: ``kg m-2 s-1``, ``kg m^-2 s^-1``, ``kg/m^2/s``,
+            or ``kg m**-2 s**-1``).
+        temporal: Temporal resolution identifier; must be ``"daily_mean"``.
+
+    Returns:
+        A new ``xarray.DataArray`` in ``float32`` with values in ``mm/day``
+        and updated metadata attributes.
+
+    Raises:
+        ValueError: If ``units`` is not in the supported flux set,
+            ``temporal`` is not ``"daily_mean"``, or the ``time`` dimension
+            is empty.
+    """
     units = str(da.attrs.get("units", "")).strip().lower()
     expected_units = {
         "kg m-2 s-1",
