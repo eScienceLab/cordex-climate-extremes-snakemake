@@ -224,6 +224,30 @@ def annual_aggregate_all_vars_to_file(
     temporal: str,
     kelvin_to_c: float,
 ):
+    """Aggregate all variables in a NetCDF file to annual summaries and save.
+
+    Opens ``nc_path`` via :func:`open_ds`, converts precipitation flux to
+    ``mm/day`` before summing to ``mm/year`` (or converts Kelvin temperature
+    fields to Celsius before averaging annually), preserves variable and
+    dataset metadata, creates parent directories if needed, and writes the
+    output NetCDF file.
+
+    Args:
+        nc_path: Path to the input NetCDF file.
+        out_path: Destination path for the aggregated annual NetCDF file.
+        is_precip_file: Whether the dataset represents precipitation flux
+            requiring daily conversion and annual summation.
+        temporal: Temporal resolution identifier passed to
+            :func:`convert_precip_flux_to_mm_per_timestep` (e.g.,
+            ``"daily_mean"``).
+        kelvin_to_c: Offset used when converting Kelvin temperature variables to
+            Celsius.
+
+    Raises:
+        ValueError: If the input dataset fails validation in :func:`open_ds`
+            or precipitation unit/temporal checks fail.
+        OSError: If reading the input or writing ``out_path`` fails.
+    """
     ds = open_ds(nc_path)
     out_vars = {}
 
