@@ -1,3 +1,12 @@
+"""Compute and export annual heatwave indices (CDD, Humidex, and simplified WBGT).
+
+Supports execution both as a Snakemake ``script:`` rule (via ``snakemake`` in
+globals and :func:`run_from_snakemake`) and as a standalone CLI utility (via
+:func:`main` and :func:`parse_args`). Reads daily maximum temperature (TX) and
+relative humidity (RH) NetCDF datasets, normalizes units to Celsius and
+percent, aligns time axes, and exports spatial-mean, gridded, and point-level
+outputs in CSV, TXT, and NetCDF formats.
+"""
 import argparse
 import logging
 from pathlib import Path
@@ -310,6 +319,28 @@ def compute_humidex_daily(
     engine: str,
     model: str,
 ) -> xr.DataArray:
+    """Compute daily Humidex from temperature and relative humidity DataArrays.
+
+    Dispatches calculation to either ``pythermalcomfort`` (using ``model`` with
+    ``round_output=False``) or ``thermofeel`` (computing dew point first and
+    converting Humidex values between Kelvin and Celsius), returning a
+    ``DataArray`` aligned to ``tx`` coordinates and dimensions.
+
+    Args:
+        tx: Air temperature ``xarray.DataArray`` (expected in Celsius).
+        rh: Relative humidity ``xarray.DataArray`` (expected in percent).
+        engine: Calculation backend name (``"pythermalcomfort"`` or
+            ``"thermofeel"``, case-insensitive).
+        model: Humidex model identifier passed to ``pythermalcomfort`` when
+            ``engine`` is ``"pythermalcomfort"``.
+
+    Returns:
+        An ``xarray.DataArray`` named ``"Humidex"`` with ``tx`` coords/dims
+        and updated ``long_name`` and ``units`` attributes.
+
+    Raises:
+        ValueError: If ``engine`` is not supported.
+    """
     eng = engine.lower().strip()
     if eng == "pythermalcomfort":
         humidex_values = pt_humidex(
@@ -341,6 +372,20 @@ def compute_humidex_daily(
 
 
 def compute_wbgt_simple_daily(tx: xr.DataArray, rh: xr.DataArray) -> xr.DataArray:
+    """Compute daily simplified WBGT from temperature and relative humidity.
+
+    Converts ``tx`` to Kelvin for :func:`thermofeel.calculate_wbgt_simple`,
+    converts the returned simplified Wet Bulb Globe Temperature back to
+    Celsius, and wraps it in an ``xarray.DataArray`` aligned to ``tx``.
+
+    Args:
+        tx: Air temperature ``xarray.DataArray`` (expected in Celsius).
+        rh: Relative humidity ``xarray.DataArray`` (expected in percent).
+
+    Returns:
+        An ``xarray.DataArray`` named ``"WBGT_simple"`` with ``tx`` coords/dims
+        and ``long_name`` and ``units`` (``"C"``) metadata.
+    """
     wbgt_simple_k = thermofeel.calculate_wbgt_simple(tx.values + 273.15, rh.values)
     wbgt_simple_c = np.asarray(wbgt_simple_k) - 273.15
     da = xr.DataArray(wbgt_simple_c, coords=tx.coords, dims=tx.dims, name="WBGT_simple")
@@ -356,6 +401,42 @@ def run_heatwave_indices(
     period_tag: str,
     settings: dict[str, Any] | None = None,
 ) -> None:
+    def run_heatwave_indices(
+    tx_file: Path,
+    rh_file: Path,
+    out_dir: Path,
+    period_tag: str,
+    settings: dict[str, Any] | None = None,
+) -> None:
+    """Compute and export annual CDD, Humidex, and simplified WBGT outputs.
+
+    Opens ``tx_file`` and ``rh_file``, selects and unit-normalizes the primary
+    temperature and relative humidity variables, aligns them along ``time``,
+    computes daily and annual Cooling Degree Days (CDD), Humidex, and
+    simplified WBGT (with optional cooling-season masking), and writes
+    combined/per-index CSV, TXT, and NetCDF files plus spatial-point tables.
+
+    Args:
+        tx_file: Path to the NetCDF file containing maximum temperature.
+        rh_file: Path to the NetCDF file containing relative humidity.
+        out_dir: Directory where tabular and NetCDF outputs are written.
+        period_tag: Label appended to output filenames (e.g., ``"1981_2010"``).
+        settings: Optional configuration overrides for base temperature
+            (``tbase_c``), cooling-season bounds (``cooling_start``,
+            ``cooling_end``), Humidex backend/model (``humidex_engine``,
+            ``humidex_model``), annual aggregations (``annual_agg_humidex``,
+            ``annual_agg_wbgt``), and cooling-season masks
+            (``apply_cooling_season_to_humidex``,
+            ``apply_cooling_season_to_wbgt``).
+
+    Raises:
+        FileNotFoundError: If either input NetCDF file does not exist.
+        RuntimeError: If opening either NetCDF dataset fails.
+        ValueError: If datasets lack required variables/dimensions, have no
+            overlapping ``time`` steps, or have mismatched annual ``year``
+            coordinates across indices.
+        OSError: If writing output files fails.
+    """
     cfg = settings or {}
     tbase_c = float(cfg.get("tbase_c", 26.0))
     cooling_start = str(cfg.get("cooling_start", "05-01"))
@@ -553,6 +634,24 @@ def run_heatwave_indices(
 
 
 def run_from_snakemake(smk: Any) -> None:
+    """Bridge a Snakemake rule object into :func:`run_heatwave_indices`.
+
+    Resolves ``tx`` and ``rh`` input paths, output directory, and
+    ``period_tag`` from ``smk`` (falling back to workflow config or positional
+    inputs/outputs), merges any ``smk.params`` overrides on top of
+    ``config["heatwave_indices"]``, and executes the heatwave calculation.
+
+    Args:
+        smk: Snakemake execution context (e.g., ``snakemake``) exposing
+            ``input``, ``output``, ``params``, ``wildcards``, and ``config``.
+
+    Raises:
+        FileNotFoundError: If either input NetCDF file does not exist.
+        RuntimeError: If opening either NetCDF dataset fails.
+        ValueError: If datasets are invalid or lack overlapping time/year
+            coordinates.
+        OSError: If writing output files fails.
+    """
     cfg = getattr(smk, "config", {}) or {}
     hw_cfg = cfg.get("heatwave_indices", {}) if isinstance(cfg, dict) else {}
 
@@ -600,6 +699,16 @@ def run_from_snakemake(smk: Any) -> None:
 
 
 def parse_args() -> argparse.Namespace:
+    """Parse CLI arguments for the standalone heatwave indices script.
+
+    Defines required NetCDF input/output paths (``--tx-file``, ``--rh-file``,
+    ``--out-dir``) and optional configuration flags controlling
+    ``period_tag``, cooling-season bounds, base temperature, Humidex backend
+    and model, annual aggregations, and cooling-season masks.
+
+    Returns:
+        An ``argparse.Namespace`` containing the parsed CLI arguments.
+    """
     parser = argparse.ArgumentParser(
         description="Compute annual CDD, Humidex, and simplified WBGT indices from TX and RH NetCDF files."
     )
@@ -620,6 +729,20 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
+    """CLI entry point for computing heatwave indices from NetCDF inputs.
+
+    Initializes logging via :func:`configure_logging`, parses CLI options with
+    :func:`parse_args`, maps them into a ``settings`` dictionary, and invokes
+    :func:`run_heatwave_indices`.
+
+    Raises:
+        SystemExit: If CLI argument parsing fails or ``--help`` is requested.
+        FileNotFoundError: If either input NetCDF file does not exist.
+        RuntimeError: If opening either NetCDF dataset fails.
+        ValueError: If datasets are invalid or lack overlapping time/year
+            coordinates.
+        OSError: If writing output files fails.
+    """
     configure_logging()
     args = parse_args()
     settings = {
