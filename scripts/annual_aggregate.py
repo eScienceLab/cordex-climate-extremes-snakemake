@@ -110,6 +110,18 @@ def convert_precip_flux_to_mm_per_timestep(da: xr.DataArray) -> xr.DataArray:
 
 
 def main():
+    """Aggregate a NetCDF climate variable to annual summaries for Snakemake.
+
+    Reads the input dataset injected via ``snakemake``, converts precipitation
+    flux to daily totals before summing to ``mm/year``, converts Kelvin
+    temperature variables to Celsius before computing annual means, preserves
+    variable and dataset metadata, and writes the resulting NetCDF file.
+
+    Raises:
+        KeyError: If ``kelvin_to_c`` is missing from ``snakemake.config``.
+        ValueError: If the input NetCDF lacks data variables or a ``time``
+            dimension/coordinate (propagated from :func:`open_ds`).
+    """
     cfg = snakemake.config
 
     input_path = Path(snakemake.input.nc_file)
