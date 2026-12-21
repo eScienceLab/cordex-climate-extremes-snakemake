@@ -1,3 +1,8 @@
+"""Compute multi-period annual heatwave indices (CDD_cooling, Humidex, WBGT_simple) from NetCDF TX/RH data.
+
+Supports both standalone CLI execution and Snakemake integration, exporting
+compressed NetCDF fields, spatial-mean time series, and point-level CSV/TXT tables.
+"""
 import argparse
 import logging
 from pathlib import Path
@@ -874,6 +879,24 @@ def run_scenario(
 
 
 def run_from_snakemake(smk: Any) -> None:
+    """Execute the heatwave scenario pipeline from a Snakemake rule object.
+
+    Extracts ``heatwave_periods`` settings and TX/RH filename prefixes from
+    ``smk.config``, resolves the scenario name from ``smk.params.scenario`` or
+    ``smk.wildcards.scenario`` (defaulting to ``"rcp_4.5"``), determines the
+    output directory from ``params.out_dir``, ``output.combined_csv``, or a
+    configured fallback path, and runs :func:`run_scenario`.
+
+    Args:
+        smk: Snakemake execution context object exposing ``config``,
+            ``params``, ``wildcards``, and ``output`` attributes.
+
+    Raises:
+        FileNotFoundError: If required TX/RH files are missing and
+            ``require_all_periods`` is enabled.
+        ValueError: If no periods are processed or dataset alignment fails.
+        OSError: If writing scenario outputs fails.
+    """
     cfg = getattr(smk, "config", {}) or {}
     hw_cfg = cfg.get("heatwave_periods", {}) if isinstance(cfg, dict) else {}
     tx_prefix = str(cfg.get("tx_filename", "maximum_2m_temperature_in_the_last_24_hours"))
@@ -904,6 +927,16 @@ def run_from_snakemake(smk: Any) -> None:
 
 
 def parse_args() -> argparse.Namespace:
+    """Parse CLI arguments for standalone heatwave index computation.
+
+    Defines options for target scenarios, output/historical directories,
+    ``CDD_cooling`` baseline and cooling-season bounds, ``Humidex`` and
+    ``WBGT_simple`` engines/aggregations, optional cooling-season masking,
+    and missing-period handling.
+
+    Returns:
+        Parsed ``argparse.Namespace`` containing CLI configuration values.
+    """
     parser = argparse.ArgumentParser(
         description="Compute multi-period annual CDD_cooling, Humidex, and WBGT_simple indices."
     )
@@ -939,6 +972,18 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
+    """Run the standalone CLI heatwave index pipeline across scenarios.
+
+    Initializes logging, parses CLI arguments, constructs the configuration
+    dictionary and TX/RH filename prefixes, and executes
+    :func:`run_scenario` for each requested scenario under ``args.out_root``.
+
+    Raises:
+        FileNotFoundError: If required TX/RH files are missing and
+            ``--allow-missing-periods`` is not set.
+        ValueError: If no periods are processed or dataset alignment fails.
+        OSError: If writing scenario outputs fails.
+    """
     configure_logging()
     args = parse_args()
     tx_prefix = "maximum_2m_temperature_in_the_last_24_hours"
