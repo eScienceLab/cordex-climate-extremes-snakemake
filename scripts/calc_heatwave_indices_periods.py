@@ -175,6 +175,22 @@ def rh_to_percent_if_needed(da: xr.DataArray) -> xr.DataArray:
 
 
 def annual_aggregate(da: xr.DataArray, how: str) -> xr.DataArray:
+    """Aggregate a time-indexed DataArray to annual values.
+
+    Groups ``da`` by ``time.year`` and reduces along ``time`` ignoring ``NaN``
+    values using ``"mean"``, ``"max"``, or ``"sum"`` (case-insensitive,
+    whitespace-trimmed).
+
+    Args:
+        da: Input ``xarray.DataArray`` with a ``time`` coordinate.
+        how: Aggregation method name (``"mean"``, ``"max"``, or ``"sum"``).
+
+    Returns:
+        An ``xarray.DataArray`` indexed by ``year``.
+
+    Raises:
+        ValueError: If ``how`` is not one of the supported aggregation methods.
+    """
     agg = how.lower().strip()
     if agg == "mean":
         return da.groupby("time.year").mean("time", skipna=True)
@@ -188,12 +204,44 @@ def annual_aggregate(da: xr.DataArray, how: str) -> xr.DataArray:
 def apply_cooling_season_mask(
     da: xr.DataArray, cooling_start: str, cooling_end: str
 ) -> xr.DataArray:
+    """Mask a time-indexed DataArray to dates within the cooling season.
+
+    Formats ``da["time"]`` as ``"%m-%d"`` strings, builds a boolean mask for
+    dates falling inclusively between ``cooling_start`` and ``cooling_end``,
+    and applies it with :meth:`xarray.DataArray.where` (setting outside dates
+    to ``NaN``).
+
+    Args:
+        da: Input ``xarray.DataArray`` with a datetime-like ``time``
+            coordinate.
+        cooling_start: Inclusive start date formatted as ``"MM-DD"`` (e.g.,
+            ``"05-01"``).
+        cooling_end: Inclusive end date formatted as ``"MM-DD"`` (e.g.,
+            ``"09-30"``).
+
+    Returns:
+        A masked ``xarray.DataArray`` retaining values inside the cooling
+        season and ``NaN`` elsewhere.
+    """
     mmdd = da["time"].dt.strftime("%m-%d")
     mask = (mmdd >= cooling_start) & (mmdd <= cooling_end)
     return da.where(mask)
 
 
 def spatial_mean_over_non_year_dims(da: xr.DataArray) -> xr.DataArray:
+    """Average a DataArray over all dimensions except ``year``.
+
+    Computes a ``NaN``-ignoring mean across every dimension in ``da.dims``
+    other than ``"year"``. If ``"year"`` is the only dimension (or no other
+    dimensions exist), returns ``da`` unchanged.
+
+    Args:
+        da: Input ``xarray.DataArray`` to reduce.
+
+    Returns:
+        A ``DataArray`` averaged over non-``year`` dimensions, or ``da``
+        unchanged when no reduction dimensions remain.
+    """
     dims_to_mean = [d for d in da.dims if d != "year"]
     if dims_to_mean:
         return da.mean(dim=dims_to_mean, skipna=True)
