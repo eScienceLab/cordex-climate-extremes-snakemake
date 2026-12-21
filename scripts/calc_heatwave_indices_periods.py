@@ -15,6 +15,12 @@ logger = logging.getLogger(__name__)
 
 
 def configure_logging() -> None:
+    """Configure root logging with timestamps, levels, and logger names.
+
+    Sets the default logging level to ``logging.INFO`` and applies a
+    ``"%(asctime)s [%(levelname)s] %(name)s: %(message)s"`` format via
+    :func:`logging.basicConfig`.
+    """
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -22,6 +28,27 @@ def configure_logging() -> None:
 
 
 def open_ds(nc_path: Path) -> xr.Dataset:
+    """Open a NetCDF dataset with decoded times and validate basic structure.
+
+    Checks that ``nc_path`` exists before opening it with ``xarray``, wraps
+    read/decode failures in a ``RuntimeError``, and verifies that the dataset
+    contains at least one data variable and a ``time`` dimension or
+    coordinate—closing the file handle before raising if validation fails.
+
+    Args:
+        nc_path: Path to the NetCDF file to open.
+
+    Returns:
+        An opened ``xarray.Dataset`` with decoded times, data variables, and a
+        ``time`` dimension or coordinate.
+
+    Raises:
+        FileNotFoundError: If ``nc_path`` does not exist on disk.
+        RuntimeError: If ``xarray.open_dataset`` fails with ``OSError`` or
+            ``ValueError``.
+        ValueError: If the dataset has no data variables or lacks a ``time``
+            dimension/coordinate.
+    """
     if not nc_path.exists():
         raise FileNotFoundError(f"NetCDF file not found: {nc_path.resolve()}")
 
@@ -42,6 +69,23 @@ def open_ds(nc_path: Path) -> xr.Dataset:
 
 
 def find_main_variable(ds: xr.Dataset, preferred_keywords: list[str] | None = None) -> str:
+    """Select the primary data variable containing a ``time`` dimension.
+
+    Filters ``ds.data_vars`` to variables with a ``"time"`` dimension, returns
+    it immediately if there is only one match, and otherwise ranks candidates
+    by counting case-insensitive matches against ``preferred_keywords``.
+
+    Args:
+        ds: Input ``xarray.Dataset`` to inspect.
+        preferred_keywords: Optional list of substrings used to score candidate
+            variable names when multiple time-indexed variables exist.
+
+    Returns:
+        Name of the selected variable in ``ds``.
+
+    Raises:
+        ValueError: If no variable in ``ds`` includes a ``"time"`` dimension.
+    """
     candidates = [v for v in ds.data_vars if "time" in ds[v].dims]
     if not candidates:
         raise ValueError(
@@ -60,6 +104,20 @@ def find_main_variable(ds: xr.Dataset, preferred_keywords: list[str] | None = No
 
 
 def to_celsius_if_needed(da: xr.DataArray) -> xr.DataArray:
+    """Convert a temperature DataArray from Kelvin to Celsius when needed.
+
+    Checks ``units`` metadata first (``"k"`` or ``"kelvin"``). When ``units``
+    is empty or missing, falls back to a heuristic using the spatial mean of
+    the first ``time`` slice—converting if it exceeds ``100.0``—and logs any
+    extraction errors at debug level before returning ``da`` unchanged.
+
+    Args:
+        da: Input ``xarray.DataArray`` representing temperature.
+
+    Returns:
+        A new ``xarray.DataArray`` in Celsius with ``units`` set to ``"C"`` if
+        Kelvin is detected, or ``da`` unchanged otherwise.
+    """
     units = str(da.attrs.get("units", "")).strip().lower()
 
     if units in {"k", "kelvin"}:
@@ -83,6 +141,21 @@ def to_celsius_if_needed(da: xr.DataArray) -> xr.DataArray:
 
 
 def rh_to_percent_if_needed(da: xr.DataArray) -> xr.DataArray:
+    """Convert fractional relative humidity to percentage when needed.
+
+    Returns ``da`` unchanged if ``units`` metadata already indicates percent
+    (``"%"``, ``"percent"``, or ``"percentage"``). Otherwise inspects the
+    maximum value across ``da`` and scales by ``100.0`` (updating ``units`` to
+    ``"%"``) if that maximum is at most ``1.5``, logging any inspection errors
+    at debug level.
+
+    Args:
+        da: Input ``xarray.DataArray`` representing relative humidity.
+
+    Returns:
+        A ``DataArray`` in percent units if fractional scaling was applied, or
+        ``da`` unchanged otherwise.
+    """
     units = str(da.attrs.get("units", "")).strip().lower()
 
     if units in {"%", "percent", "percentage"}:
