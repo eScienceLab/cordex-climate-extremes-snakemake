@@ -401,6 +401,35 @@ def combine_dataarrays(dataarrays: list[xr.DataArray]) -> xr.DataArray:
 def compute_heatwave_indices_for_period(
     period_info: dict[str, Any], settings: dict[str, Any]
 ) -> dict[str, xr.DataArray]:
+    """Compute annual heatwave indices for a single climate period.
+
+    Opens the period's TX and RH NetCDF files, normalizes units, aligns and
+    subsets the time axis to ``[start, end]`` inclusive, computes daily and
+    annual ``CDD_cooling``, ``Humidex`` (via ``pythermalcomfort`` or
+    ``thermofeel``), and ``WBGT_simple``, applies optional cooling-season
+    masks, and returns materialized annual ``DataArray`` objects before
+    closing the input datasets.
+
+    Args:
+        period_info: Mapping with ``"period"``, ``"start"``, ``"end"``,
+            ``"tx_path"``, and ``"rh_path"`` entries for the target period.
+        settings: Configuration overrides for ``tbase_c``, ``cooling_start``,
+            ``cooling_end``, ``humidex_engine``, ``humidex_model``,
+            ``annual_agg_humidex``, ``annual_agg_wbgt``,
+            ``apply_cooling_season_to_humidex``, and
+            ``apply_cooling_season_to_wbgt``.
+
+    Returns:
+        Dictionary mapping ``"CDD_cooling"``, ``"Humidex"``, and
+        ``"WBGT_simple"`` to loaded annual ``xarray.DataArray`` objects.
+
+    Raises:
+        FileNotFoundError: If either input NetCDF file does not exist.
+        RuntimeError: If opening either NetCDF dataset fails.
+        ValueError: If variables/time coordinates are missing, datasets have no
+            overlapping time steps, no steps fall in ``[start, end]``, or
+            ``humidex_engine`` is unsupported.
+    """
     period_label = str(period_info["period"])
     start_year = int(period_info["start"])
     end_year = int(period_info["end"])
@@ -547,6 +576,26 @@ def build_periods_from_config(
     tx_prefix: str,
     rh_prefix: str,
 ) -> list[dict[str, Any]]:
+    """Build period metadata specifications for a given climate scenario.
+
+    Uses explicit scenario period definitions from ``hw_cfg["scenarios"]`` when
+    present, resolving per-period ``tx_path`` and ``rh_path`` entries (or
+    defaulting them under ``hist_dir`` or ``crop_dir``). Otherwise falls back
+    to default ``HIST`` (1980–2004), ``P1`` (2025–2049), and ``P2``
+    (2075–2099) period definitions.
+
+    Args:
+        hw_cfg: Heatwave configuration dictionary containing optional
+            ``"hist_dir"`` and ``"scenarios"`` mappings.
+        scenario_name: Key identifying the target scenario in ``hw_cfg["scenarios"]``
+            and fallback ``output_cropped_<scenario_name>`` directory.
+        tx_prefix: Filename prefix for daily maximum temperature NetCDF files.
+        rh_prefix: Filename prefix for relative humidity NetCDF files.
+
+    Returns:
+        A list of period dictionaries, each containing ``"period"``,
+        ``"start"``, ``"end"``, ``"tx_path"``, and ``"rh_path"`` keys.
+    """
     hist_dir = Path(hw_cfg.get("hist_dir", "output_cropped"))
     scenarios = hw_cfg.get("scenarios", {})
     scen_cfg = scenarios.get(scenario_name)
@@ -601,6 +650,31 @@ def run_scenario(
     periods: list[dict[str, Any]],
     settings: dict[str, Any],
 ) -> None:
+    """Compute, combine, and export annual heatwave indices for a scenario.
+
+    Iterates over ``periods``, validates input TX/RH NetCDF availability
+    (raising ``FileNotFoundError`` when ``require_all_periods`` is true or
+    skipping missing periods with a warning), computes per-period indices via
+    :func:`compute_heatwave_indices_for_period`, concatenates and deduplicates
+    annual fields, and exports spatial-mean CSV/TXT tables, compressed NetCDF
+    datasets, and point-level tables.
+
+    Args:
+        scenario_name: Name of the climate scenario being processed.
+        out_dir: Directory where tabular and NetCDF scenario outputs are saved.
+        periods: Sequence of period specification dicts passed to
+            :func:`compute_heatwave_indices_for_period`.
+        settings: Scenario configuration overrides for ``require_all_periods``,
+            ``tbase_c``, ``cooling_start``, ``cooling_end``,
+            ``annual_agg_humidex``, and ``annual_agg_wbgt``.
+
+    Raises:
+        FileNotFoundError: If required TX/RH files are missing and
+            ``require_all_periods`` is enabled.
+        ValueError: If no periods are processed, if annual ``year`` axes
+            disagree across indices, or if datasets lack required coordinates.
+        OSError: If writing CSV, TXT, or NetCDF outputs fails.
+    """
     require_all_periods = bool(settings.get("require_all_periods", True))
     tbase_c = float(settings.get("tbase_c", 26.0))
     cooling_start = str(settings.get("cooling_start", "05-01"))
