@@ -126,8 +126,22 @@ def to_celsius_if_needed(da: xr.DataArray, kelvin_to_c: float) -> xr.DataArray:
 
 
 def infer_constant_timestep_seconds(time_coord: xr.DataArray) -> float:
-    """
-    Compute constant time step in seconds.
+    """Infer and validate a constant time step in seconds from a time coordinate.
+
+    Computes consecutive differences along ``time_coord``, converts them to
+    seconds, and verifies that all steps match the first step within floating-point
+    tolerance.
+
+    Args:
+        time_coord: One-dimensional ``xarray.DataArray`` containing datetime-like
+            or timedelta-compatible coordinate values.
+
+    Returns:
+        Constant interval duration in seconds.
+
+    Raises:
+        ValueError: If ``time_coord`` has fewer than two values or if the time
+            steps are not uniform.
     """
     time_values = time_coord.values
 
