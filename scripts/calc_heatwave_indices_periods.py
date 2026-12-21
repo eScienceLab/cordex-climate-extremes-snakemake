@@ -352,6 +352,17 @@ def save_netcdf_compressed(ds: xr.Dataset, out_path: Path) -> None:
 
 
 def sort_and_remove_duplicate_years(da: xr.DataArray) -> xr.DataArray:
+    """Sort an annual DataArray by ``year`` and drop duplicate year entries.
+
+    Sorts ``da`` along ``"year"`` in ascending order and retains the first
+    occurrence of each unique year value using positional indexing.
+
+    Args:
+        da: Input ``xarray.DataArray`` indexed by a ``"year"`` coordinate.
+
+    Returns:
+        A deduplicated ``xarray.DataArray`` sorted by ``"year"``.
+    """
     da = da.sortby("year")
     values = da["year"].values
     _, unique_idx = np.unique(values, return_index=True)
@@ -360,6 +371,23 @@ def sort_and_remove_duplicate_years(da: xr.DataArray) -> xr.DataArray:
 
 
 def combine_dataarrays(dataarrays: list[xr.DataArray]) -> xr.DataArray:
+    """Concatenate annual DataArrays along ``year`` and deduplicate years.
+
+    Joins ``dataarrays`` with an outer alignment along ``"year"`` using minimal
+    coordinate merging and ``"override"`` compatibility, then delegates to
+    :func:`sort_and_remove_duplicate_years`.
+
+    Args:
+        dataarrays: Non-empty sequence of annual ``xarray.DataArray`` objects
+            to concatenate.
+
+    Returns:
+        A combined ``xarray.DataArray`` sorted by ``"year"`` with unique
+        years.
+
+    Raises:
+        ValueError: If ``dataarrays`` is empty or cannot be concatenated.
+    """
     combined = xr.concat(
         dataarrays,
         dim="year",
